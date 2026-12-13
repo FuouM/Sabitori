@@ -8,6 +8,7 @@ import {
   AUDIO_EXTENSIONS,
   errorText,
   FAMILY_LABELS,
+  formatBytes,
   formatGb,
   GIB,
   settle,
@@ -28,7 +29,8 @@ import {
   type ModelsLocation,
 } from "./api";
 import { sw, swSignals } from "./theme";
-import { Download } from "./Download";
+import { ManageModels } from "./ManageModels";
+import { downloadApi, type HubIndex } from "./downloadApi";
 import { Models } from "./Models";
 import { createQueue, QueueList } from "./Queue";
 import { buildRecipe, DROPPED_SETTINGS, ensembleMembers, isAllStems, RECIPE_DEFAULTS, RecipePanel, type RecipeSettings } from "./Recipe";
@@ -115,6 +117,9 @@ function savedSettings(saved: LoadedSettings): Partial<Settings> {
   return v as Partial<Settings>;
 }
 
+/** Model-list value prefix of a hub model not downloaded yet (`hub:<export dir>`). */
+const HUB_PREFIX = "hub:";
+
 /** The last two components of a folder path, for menu labels (menu rows are one line). */
 function shortPath(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
@@ -177,7 +182,9 @@ export function App(props: { saved: LoadedSettings }) {
   const [selectedItem, setSelectedItem] = createSignal<number | null>(null);
   const [dragging, setDragging] = createSignal(false);
   const [importOpen, setImportOpen] = createSignal(false);
-  const [downloadOpen, setDownloadOpen] = createSignal(false);
+  const [manageOpen, setManageOpen] = createSignal(false);
+  /** A hub model picked in the model list whose manifest is being installed. */
+  const [installing, setInstalling] = createSignal<string | null>(null);
   /** Pane sizes while a splitter drags; saved to the settings when it lets go. */
   const [queueWidth, setQueueWidth] = createSignal(settings.queueWidth);
   const [playerHeight, setPlayerHeight] = createSignal(settings.playerHeight);
@@ -218,6 +225,9 @@ export function App(props: { saved: LoadedSettings }) {
   const catalog = () => settledValue(catalogResult());
   const locationResult = createMemo<Settled<ModelsLocation> | null>(() => settle(api.modelsLocation()), { loadingValue: null });
   const modelsLocation = () => settledValue(locationResult());
+  // The hub's models, for the model list's not-yet-downloaded entries; offline, the list shows the models folder only.
+  const hubResult = createMemo<Settled<HubIndex> | null>(() => settle(downloadApi.hubIndex()), { loadingValue: null });
+  const hub = () => settledValue(hubResult());
   /** `affects`: the rescan reads as pending (`isPending`) until it lands. After the pending flush: the caller's own
    * writes (a dialog's end of import) land at once instead of waiting with the scan. */
   const rescan = () =>
@@ -225,6 +235,7 @@ export function App(props: { saved: LoadedSettings }) {
       affects(catalogResult);
       void refresh(catalogResult);
       void refresh(locationResult);
+      void refresh(hubResult);
     });
   const readyModels = createMemo(() => (catalog() ?? []).filter((m) => m.runPath !== null));
   const selected = () => readyModels().find((m) => m.runPath === settings.model) ?? readyModels()[0];
@@ -277,17 +288,38 @@ export function App(props: { saved: LoadedSettings }) {
       ...Array.from({ length: Math.max(0, Math.floor(maxVram() / GIB) - 1) }, (_, i) => ({ value: String(i + 1), label: `${i + 1} GB` })),
     ]),
   );
-  /** The model list by family (the catalog is sorted by family, then name); each entry names what it writes. */
+  /** The hub's default export of each model with no export in the models folder; picking one installs it. */
+  const hubOnly = createMemo(() => {
+    const local = new Set((catalog() ?? []).flatMap((m) => [m.file, ...m.converted.map((c) => fileName(c.dir))]));
+    return (hub()?.models ?? []).flatMap((m) => {
+      const e = m.exports.find((x) => x.default);
+      return e && !e.installed && !local.has(e.dir) && !local.has(m.source.file) ? [{ model: m, export: e }] : [];
+    });
+  });
+  /** The hub listing of the export at `path` (a catalog run path), when the hub carries it. */
+  const hubExportOf = (path: string) => {
+    const dir = fileName(path);
+    for (const m of hub()?.models ?? []) for (const e of m.exports) if (e.dir === dir) return e;
+    return undefined;
+  };
+  /** The model list by family (the catalog is sorted by family, then name): the models folder's models, then the hub's
+   * models not downloaded yet; each entry names what it writes. */
   const modelGroups = createMemo<OptionGroup[]>(() => {
-    const groups: { label: string; options: GroupedOption[] }[] = [];
+    const byFamily = new Map<string, GroupedOption[]>(Object.values(FAMILY_LABELS).map((l) => [l, []]));
     for (const m of readyModels()) {
-      const label = FAMILY_LABELS[m.family];
-      let g = groups[groups.length - 1];
-      if (g?.label !== label) groups.push((g = { label, options: [] }));
       const stems = m.family === "apollo" ? "restores audio" : stemSummary(m.outputs);
-      g.options.push({ value: m.runPath!, label: `${m.name} · ${stems}`, title: `${m.file}\nWrites: ${stems}` });
+      byFamily.get(FAMILY_LABELS[m.family])!.push({ value: m.runPath!, label: `${m.name} · ${stems}`, title: `${m.file}\nWrites: ${stems}` });
     }
-    return groups;
+    for (const { model: m, export: e } of hubOnly()) {
+      const stems = m.family === "apollo" ? "restores audio" : stemSummary(m.stems);
+      const size = formatBytes(e.sizes[settings.backend]);
+      byFamily.get(FAMILY_LABELS[m.family])!.push({
+        value: `${HUB_PREFIX}${e.dir}`,
+        label: `${m.name} · ${stems} · download ${size}`,
+        title: `${m.source.file} by ${m.author} (license: ${m.license})\nWrites: ${stems}\nNot downloaded: picking it fetches its manifest; its first job downloads up to ${size} for ${settings.backend}.`,
+      });
+    }
+    return [...byFamily].filter(([, options]) => options.length > 0).map(([label, options]) => ({ label, options }));
   });
   /** Tiered picker: the selected model's family group (its models), and the families to pick from. */
   const familyGroup = () => modelGroups().find((g) => g.label === (selected() ? FAMILY_LABELS[selected()!.family] : undefined)) ?? modelGroups()[0];
@@ -320,7 +352,7 @@ export function App(props: { saved: LoadedSettings }) {
       : !jobRecipe()
         ? ensembleMode()
           ? "Pick two or more ensemble models."
-          : "No model ready: Models › Download models… or Import models…"
+          : "No model ready: pick one in the model list, or Models › Manage models… / Import models…"
         : busy()
           ? "A job is running"
           : null;
@@ -355,10 +387,31 @@ export function App(props: { saved: LoadedSettings }) {
     if (dir) await setModelsDir(dir);
   }
 
-  /** The model select's tooltip: the source file and what it writes. */
+  /** The model select's tooltip: the source file, what it writes and what its first job still downloads. */
   function modelTitle(): string {
     const m = selected();
-    return m ? `${m.file}\nWrites: ${m.family === "apollo" ? "restores audio" : stemSummary(m.outputs)}` : "Model";
+    if (!m) return "Model";
+    const missing = m.runPath ? (hubExportOf(m.runPath)?.missing[settings.backend] ?? 0) : 0;
+    const download = missing > 0 ? `\nThe first job downloads up to ${formatBytes(missing)} of graphs for ${settings.backend}.` : "";
+    return `${m.file}\nWrites: ${m.family === "apollo" ? "restores audio" : stemSummary(m.outputs)}${download}`;
+  }
+
+  /** Picks a model of the list: a hub model not downloaded yet is installed by its manifest first. */
+  async function pickModel(value: string) {
+    if (!value.startsWith(HUB_PREFIX)) {
+      update({ model: value });
+      return;
+    }
+    const dir = value.slice(HUB_PREFIX.length);
+    setInstalling(dir);
+    try {
+      update({ model: await downloadApi.installModel(dir) });
+      rescan();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setInstalling(null);
+    }
   }
 
   async function browseUvrDir() {
@@ -521,7 +574,7 @@ export function App(props: { saved: LoadedSettings }) {
           {
             label: "Models",
             items: [
-              { label: "Download models…", action: () => setDownloadOpen(true) },
+              { label: "Manage models…", action: () => setManageOpen(true) },
               { label: "Import models…", action: () => setImportOpen(true) },
               { label: uvrDir() ? `UVR folder… (${shortPath(uvrDir())})` : "UVR folder…", action: () => void browseUvrDir(), disabled: busy() },
               {
@@ -594,10 +647,13 @@ export function App(props: { saved: LoadedSettings }) {
           }
         >
           <Show
-            when={readyModels().length > 0}
+            when={modelGroups().length > 0}
             fallback={
-              <span class="st-model ds-muted" title={settledError(catalogResult()) ?? undefined}>
-                <Show when={catalogResult() === null || isPending(catalogResult)} fallback={settledError(catalogResult()) ? "Models folder unreadable" : "No models: Models › Download models…"}>
+              <span class="st-model ds-muted" title={settledError(catalogResult()) ?? settledError(hubResult()) ?? undefined}>
+                <Show
+                  when={catalogResult() === null || isPending(catalogResult) || hubResult() === null}
+                  fallback={settledError(catalogResult()) ? "Models folder unreadable" : "No models: Models › Manage models… (needs internet) or Import models…"}
+                >
                   <Spinner inline message="Scanning models" />
                 </Show>
               </span>
@@ -612,8 +668,8 @@ export function App(props: { saved: LoadedSettings }) {
                   title={modelTitle()}
                   value={selected()?.runPath ?? ""}
                   groups={modelGroups()}
-                  disabled={busy()}
-                  onChange={(model) => update({ model })}
+                  disabled={busy() || installing() !== null}
+                  onChange={(model) => void pickModel(model)}
                 />
               }
             >
@@ -623,9 +679,12 @@ export function App(props: { saved: LoadedSettings }) {
                 title="Model family"
                 value={familyGroup()?.label ?? ""}
                 options={modelGroups().map((g) => ({ value: g.label, label: `${g.label} (${g.options.length})` }))}
-                disabled={busy()}
-                // A family's first model; the model select then lists that family.
-                onChange={(family) => update({ model: modelGroups().find((g) => g.label === family)?.options[0]?.value ?? "" })}
+                disabled={busy() || installing() !== null}
+                // A family's first model (a downloaded one when there is one); the model select then lists that family.
+                onChange={(family) => {
+                  const options = modelGroups().find((g) => g.label === family)?.options ?? [];
+                  void pickModel((options.find((o) => !o.value.startsWith(HUB_PREFIX)) ?? options[0])?.value ?? "");
+                }}
               />
               <Select
                 class="st-model"
@@ -633,8 +692,8 @@ export function App(props: { saved: LoadedSettings }) {
                 title={modelTitle()}
                 value={selected()?.runPath ?? ""}
                 options={familyGroup()?.options ?? []}
-                disabled={busy()}
-                onChange={(model) => update({ model })}
+                disabled={busy() || installing() !== null}
+                onChange={(model) => void pickModel(model)}
               />
             </Show>
           </Show>
@@ -987,7 +1046,14 @@ export function App(props: { saved: LoadedSettings }) {
         <Show when={info()}>{(i) => <span class="daw-status-cell">v{i().version}</span>}</Show>
       </footer>
       <Models open={importOpen()} uvrDir={uvrDir()} jobBusy={busy()} onClose={() => setImportOpen(false)} onCatalogChanged={rescan} />
-      <Download open={downloadOpen()} jobBusy={busy()} onClose={() => setDownloadOpen(false)} onCatalogChanged={rescan} />
+      <ManageModels
+        open={manageOpen()}
+        jobBusy={busy()}
+        backend={settings.backend}
+        catalog={catalog() ?? []}
+        onClose={() => setManageOpen(false)}
+        onCatalogChanged={rescan}
+      />
     </div>
   );
 }

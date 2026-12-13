@@ -76,6 +76,12 @@ enum Command {
     Models,
     /// List the models on the hub (Hugging Face FuouM/Sabitori_UVR, or SABITORI_HUB_URL) or download them into the models dir.
     Download(download_cmd::DownloadArgs),
+    /// List an export folder's graph files with the backends that may run each (the hub index's
+    /// `backends` per file).
+    ExportFiles {
+        /// The export folder (holding manifest.json).
+        dir: PathBuf,
+    },
     /// Package UVR MDX-Net models into the models dir (`<name>-mdx/`: the .onnx copied as is plus a
     /// manifest with UVR's model data for it).
     PackageMdx {
@@ -184,6 +190,7 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Compare(a) => separate_cmd::compare(cli.json, a),
         Command::Models => models_cmd(cli.json),
         Command::Download(a) => download_cmd::download(cli.json, a),
+        Command::ExportFiles { dir } => download_cmd::export_files(cli.json, &dir),
         Command::PackageMdx { models, uvr_dir } => package_mdx_cmd(cli.json, &models, uvr_dir.or_else(catalog::uvr_dir_from_env)),
     }
 }

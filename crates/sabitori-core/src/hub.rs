@@ -2,16 +2,23 @@
 //! lists every model with its exports, and each export folder is fetched file by file into the
 //! models dir.
 //!
-//! An export downloads into `<models dir>/<dir>.partial/` (a partial file resumes with an HTTP
-//! `Range` request when the server answers 206), every file is checked against the index's size
-//! and sha256, then the folder is renamed to `<dir>`, replacing an older one. A cancel leaves the
-//! `.partial` folder for a later resume.
+//! A download takes the files a selection names (all of them, or those one backend reads:
+//! [`HubFile::backends`]) plus `manifest.json`. An export that is not installed downloads into
+//! `<models dir>/<dir>.partial/` (a partial file resumes with an HTTP `Range` request when the
+//! server answers 206), every file is checked against the index's size and sha256, then the folder
+//! is renamed to `<dir>`, replacing an older one. An installed export (its manifest is the
+//! index's) gets its missing files in place, each written as `<file>.partial` and renamed once
+//! checked, so a file present in an installed export is always complete. A cancel leaves the
+//! partial files for a later resume.
+//!
+//! A job fetches what its model's plan runs when it is missing ([`Fetcher`]): picking a model
+//! needs only its manifest, and each backend downloads only the graphs it runs.
 
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -19,6 +26,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ureq::Agent;
+use yojin::runtime::Backend;
 
 use crate::{apollo, catalog::Family, mdxc::MANIFEST, vr};
 
@@ -87,6 +95,43 @@ pub struct HubFile {
     pub size: u64,
     /// Lowercase hex.
     pub sha256: String,
+    /// The backends that may run this graph ([`crate::catalog::export_files`]); absent: every
+    /// backend reads it (the manifest, an MDX-Net model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backends: Option<Vec<Backend>>,
+}
+
+impl HubFile {
+    pub fn used_by(&self, backend: Backend) -> bool {
+        self.backends.as_ref().is_none_or(|b| b.contains(&backend))
+    }
+}
+
+/// Bytes per backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendBytes {
+    pub directml: u64,
+    pub webgpu: u64,
+    pub cpu: u64,
+}
+
+impl BackendBytes {
+    pub fn get(&self, backend: Backend) -> u64 {
+        match backend {
+            Backend::Directml => self.directml,
+            Backend::Webgpu => self.webgpu,
+            Backend::Cpu => self.cpu,
+        }
+    }
+
+    fn add(&mut self, backend: Backend, bytes: u64) {
+        match backend {
+            Backend::Directml => self.directml += bytes,
+            Backend::Webgpu => self.webgpu += bytes,
+            Backend::Cpu => self.cpu += bytes,
+        }
+    }
 }
 
 impl HubModel {
@@ -135,6 +180,13 @@ pub struct ListedExport {
     pub default: bool,
     /// See [`installed`].
     pub installed: bool,
+    /// Bytes of the files each backend may run (the manifest included).
+    pub sizes: BackendBytes,
+    /// Of `sizes`, the bytes not in the models dir (all of them unless installed). A job downloads
+    /// the part its plan runs when it starts.
+    pub missing: BackendBytes,
+    /// Of `size`, the bytes not in the models dir.
+    pub missing_total: u64,
 }
 
 /// `models` with each export's installed state in `models_dir` (hashes every local manifest).
@@ -146,12 +198,31 @@ pub fn listing(models: Vec<HubModel>, models_dir: &Path) -> Vec<ListedModel> {
             let exports = m
                 .exports
                 .iter()
-                .map(|e| ListedExport {
-                    dir: e.dir.clone(),
-                    variant: e.variant,
-                    size: e.size,
-                    default: default == Some(e.variant),
-                    installed: installed(e, models_dir),
+                .map(|e| {
+                    let installed = installed(e, models_dir);
+                    let (mut sizes, mut missing, mut missing_total) = (BackendBytes::default(), BackendBytes::default(), 0);
+                    for f in &e.files {
+                        let absent = !installed || !models_dir.join(&e.dir).join(&f.path).is_file();
+                        if absent {
+                            missing_total += f.size;
+                        }
+                        for b in Backend::ALL.into_iter().filter(|&b| f.used_by(b)) {
+                            sizes.add(b, f.size);
+                            if absent {
+                                missing.add(b, f.size);
+                            }
+                        }
+                    }
+                    ListedExport {
+                        dir: e.dir.clone(),
+                        variant: e.variant,
+                        size: e.size,
+                        default: default == Some(e.variant),
+                        installed,
+                        sizes,
+                        missing,
+                        missing_total,
+                    }
                 })
                 .collect();
             ListedModel {
@@ -178,7 +249,7 @@ pub struct Progress {
     pub total: u64,
 }
 
-/// The error a download returns when `cancel` was set; its `.partial` folder stays for a resume.
+/// The error a download returns when `cancel` said so; its partial files stay for a resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cancelled;
 
@@ -243,25 +314,43 @@ impl Hub {
         url
     }
 
-    /// Downloads `export` into `<models_dir>/<dir>`: see the module docs. Returns
-    /// [`Cancelled`] (inside the error) when `cancel` was set.
-    pub fn download(&self, export: &HubExport, models_dir: &Path, mut progress: impl FnMut(Progress), cancel: &AtomicBool) -> Result<()> {
+    /// Downloads the files of `export` that `select` takes, and its manifest, into
+    /// `<models_dir>/<dir>`: see the module docs. Returns [`Cancelled`] (inside the error) when
+    /// `cancel` says so.
+    pub fn download(
+        &self,
+        export: &HubExport,
+        models_dir: &Path,
+        select: &dyn Fn(&HubFile) -> bool,
+        mut progress: impl FnMut(Progress),
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
         check_export(export)?;
         let target = models_dir.join(&export.dir);
+        let in_place = installed(export, models_dir);
+        let files: Vec<&HubFile> = export
+            .files
+            .iter()
+            .filter(|f| f.path == MANIFEST || select(f))
+            .filter(|f| !in_place || !target.join(&f.path).is_file())
+            .collect();
         let partial = models_dir.join(format!("{}.partial", export.dir));
-        fs::create_dir_all(&partial).with_context(|| format!("creating {}", partial.display()))?;
-        let total = export.files.iter().map(|f| f.size).sum();
+        let root = if in_place { &target } else { &partial };
+        fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+        let total = files.iter().map(|f| f.size).sum();
         let mut done = 0;
         progress(Progress { done, total });
-        for file in &export.files {
-            let path = partial.join(&file.path);
+        for file in files {
+            let path = root.join(&file.path);
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
             }
+            // In place, a file appears under its name only once complete and checked.
+            let fetch_to = if in_place { partial_file(&path) } else { path.clone() };
             self.fetch_file(
                 export,
                 file,
-                &path,
+                &fetch_to,
                 &mut |n| {
                     done += n;
                     progress(Progress { done, total });
@@ -269,6 +358,12 @@ impl Hub {
                 cancel,
             )
             .with_context(|| format!("{}/{}", export.dir, file.path))?;
+            if in_place {
+                fs::rename(&fetch_to, &path).with_context(|| format!("renaming {} to {}", fetch_to.display(), path.display()))?;
+            }
+        }
+        if in_place {
+            return Ok(());
         }
         if target.exists() {
             fs::remove_dir_all(&target).with_context(|| format!("removing the old {}", target.display()))?;
@@ -294,7 +389,7 @@ impl Hub {
                 have = 0;
             }
         }
-        if cancel.load(Ordering::Relaxed) {
+        if cancel() {
             return Err(Cancelled.into());
         }
         let url = self.file_url(export, file);
@@ -319,7 +414,7 @@ impl Hub {
         let mut body = resp.into_body().into_reader();
         let mut buf = vec![0; CHUNK];
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel() {
                 out.flush()?;
                 return Err(Cancelled.into());
             }
@@ -574,11 +669,37 @@ mod tests {
         fs::write(base.join(MANIFEST), &manifest).unwrap();
         fs::write(base.join("sub/stage a.onnx"), &graph).unwrap();
         let files = vec![
-            HubFile { path: MANIFEST.into(), size: manifest.len() as u64, sha256: sha(&manifest) },
-            HubFile { path: "sub/stage a.onnx".into(), size: graph.len() as u64, sha256: sha(&graph) },
+            HubFile { path: MANIFEST.into(), size: manifest.len() as u64, sha256: sha(&manifest), backends: None },
+            HubFile {
+                path: "sub/stage a.onnx".into(),
+                size: graph.len() as u64,
+                sha256: sha(&graph),
+                backends: Some(vec![Backend::Webgpu]),
+            },
         ];
         let export = HubExport { dir: dir.into(), variant: 256, size: files.iter().map(|f| f.size).sum(), files };
         (export, graph)
+    }
+
+    /// An index holding `export` alone, written to `<root>/index.json`.
+    fn serve_index(root: &Path, export: &HubExport) -> Index {
+        let index = Index {
+            format: INDEX_FORMAT,
+            models: vec![HubModel {
+                name: "m".into(),
+                family: Family::MdxC,
+                model_type: None,
+                stems: vec![],
+                source: HubSource { file: "m.ckpt".into(), hash: "h".into() },
+                author: "a".into(),
+                source_url: None,
+                license: "none stated".into(),
+                license_url: None,
+                exports: vec![export.clone()],
+            }],
+        };
+        fs::write(root.join("index.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+        index
     }
 
     #[test]
@@ -589,7 +710,7 @@ mod tests {
         let hub = Hub::new(format!("{}/", server.base));
         assert!(!installed(&export, &models.0));
         let mut last = None;
-        hub.download(&export, &models.0, |p| last = Some(p), &AtomicBool::new(false)).unwrap();
+        hub.download(&export, &models.0, &|_| true, |p| last = Some(p), &|| false).unwrap();
         assert_eq!(last, Some(Progress { done: export.size, total: export.size }));
         let out = models.0.join(&export.dir);
         assert_eq!(fs::read(out.join("sub/stage a.onnx")).unwrap(), graph);
@@ -613,7 +734,7 @@ mod tests {
         let server = Server::start(hub_dir.0.clone());
         let hub = Hub::new(server.base.clone());
         let mut first = None;
-        hub.download(&export, &models.0, |p| _ = first.get_or_insert(p), &AtomicBool::new(false)).unwrap();
+        hub.download(&export, &models.0, &|_| true, |p| _ = first.get_or_insert(p), &|| false).unwrap();
         assert_eq!(first, Some(Progress { done: 0, total: export.size }));
         let out = models.0.join(&export.dir);
         assert_eq!(fs::read(out.join("sub/stage a.onnx")).unwrap(), graph);
@@ -629,7 +750,7 @@ mod tests {
         let (mut export, _) = hub_export(&hub_dir.0);
         export.files[1].sha256 = "0".repeat(64);
         let server = Server::start(hub_dir.0.clone());
-        let e = Hub::new(server.base.clone()).download(&export, &models.0, |_| {}, &AtomicBool::new(false)).unwrap_err();
+        let e = Hub::new(server.base.clone()).download(&export, &models.0, &|_| true, |_| {}, &|| false).unwrap_err();
         assert!(format!("{e:#}").contains("sha256 mismatch"), "{e:#}");
         assert!(!models.0.join(&export.dir).exists());
         // The bad bytes are gone, so a later resume starts the file over.
@@ -642,10 +763,61 @@ mod tests {
         let (hub_dir, models) = (Temp::new("cancel-hub"), Temp::new("cancel-models"));
         let (export, _) = hub_export(&hub_dir.0);
         let server = Server::start(hub_dir.0.clone());
-        let e = Hub::new(server.base.clone()).download(&export, &models.0, |_| {}, &AtomicBool::new(true)).unwrap_err();
+        let e = Hub::new(server.base.clone()).download(&export, &models.0, &|_| true, |_| {}, &|| true).unwrap_err();
         assert!(e.downcast_ref::<Cancelled>().is_some(), "{e:#}");
         assert!(models.0.join(format!("{}.partial", export.dir)).is_dir());
         assert!(!models.0.join(&export.dir).exists());
+    }
+
+    /// A manifest-only install, then the graph a backend runs fetched in place by a [`Fetcher`]:
+    /// listing sizes follow, and nothing is fetched once every file is there.
+    #[test]
+    fn hub_manifest_only_install_then_fetch_in_place() {
+        let (hub_dir, models) = (Temp::new("lazy-hub"), Temp::new("lazy-models"));
+        let (export, graph) = hub_export(&hub_dir.0);
+        let index = serve_index(&hub_dir.0, &export);
+        let server = Server::start(hub_dir.0.clone());
+        let hub = Hub::new(server.base.clone());
+        // The manifest alone: installed, with every backend's graph still missing.
+        hub.download(&export, &models.0, &|_| false, |_| {}, &|| false).unwrap();
+        let out = models.0.join(&export.dir);
+        assert!(installed(&export, &models.0));
+        assert!(!out.join("sub/stage a.onnx").exists());
+        let listed = &listing(index.models.clone(), &models.0)[0].exports[0];
+        let manifest_size = export.files[0].size;
+        assert_eq!(listed.sizes, BackendBytes { directml: manifest_size, webgpu: export.size, cpu: manifest_size });
+        assert_eq!(listed.missing, BackendBytes { directml: 0, webgpu: export.size - manifest_size, cpu: 0 });
+
+        let fetcher = Fetcher::new(Hub::new(server.base.clone()));
+        let need = vec!["sub/stage a.onnx".to_owned()];
+        assert_eq!(Fetcher::missing(&out, &need), need);
+        let mut last = None;
+        fetcher.fetch(&out, &need, |p| last = Some(p), &|| false).unwrap();
+        let graph_size = graph.len() as u64;
+        assert_eq!(last, Some(Progress { done: graph_size, total: graph_size }));
+        assert_eq!(fs::read(out.join("sub/stage a.onnx")).unwrap(), graph);
+        assert!(!out.join("sub/stage a.onnx.partial").exists());
+        assert!(Fetcher::missing(&out, &need).is_empty());
+        assert_eq!(listing(index.models.clone(), &models.0)[0].exports[0].missing, BackendBytes::default());
+        // The index was read once; the graph once, the manifest once.
+        let fetched: Vec<String> = server.ranges().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(fetched.iter().filter(|p| p.ends_with("index.json")).count(), 1);
+        assert_eq!(fetched.iter().filter(|p| p.ends_with("stage%20a.onnx")).count(), 1);
+    }
+
+    /// An export whose local manifest is not the hub's is never patched with the hub's graphs.
+    #[test]
+    fn hub_fetcher_refuses_a_foreign_export() {
+        let (hub_dir, models) = (Temp::new("foreign-hub"), Temp::new("foreign-models"));
+        let (export, _) = hub_export(&hub_dir.0);
+        serve_index(&hub_dir.0, &export);
+        let out = models.0.join(&export.dir);
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join(MANIFEST), b"{\"format\": 3, \"local\": true}").unwrap();
+        let server = Server::start(hub_dir.0.clone());
+        let e = Fetcher::new(Hub::new(server.base.clone())).fetch(&out, &["sub/stage a.onnx".to_owned()], |_| {}, &|| false).unwrap_err();
+        assert!(format!("{e:#}").contains("not the hub's"), "{e:#}");
+        assert!(!out.join("sub/stage a.onnx").exists());
     }
 
     #[test]

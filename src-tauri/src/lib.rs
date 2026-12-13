@@ -230,6 +230,8 @@ pub fn run() {
             download::hub_index,
             download::start_download,
             download::cancel_download,
+            download::install_model,
+            download::delete_exports,
             settings::load_settings,
             settings::save_settings,
             waveform,

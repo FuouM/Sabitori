@@ -16,6 +16,7 @@ use sabitori_core::{
     apollo, audio,
     catalog::{self, CatalogModel, Family},
     encode::OutputFormat,
+    hub,
     mdx::MdxOptions,
     recipe::{Chain, Deverb, DeverbStems, Ensemble, EnsembleStems, ModelOptions, Recipe, SecondaryModel, StemClass, VocalSplit},
     separate::{Event, FileResult, Inputs, Job, QueueEvent, Separator, StemChoice},
@@ -392,7 +393,7 @@ pub fn separate(json: bool, a: SeparateArgs) -> Result<bool> {
         vram_cap: a.vram_limit_gb.map(|gb| (gb * 1024.0 * 1024.0 * 1024.0) as u64),
     };
     let rt = Arc::new(Runtime::beside_exe().context("starting ONNX Runtime")?);
-    let mut separator = Separator::new(rt);
+    let mut separator = Separator::new(rt).with_fetcher(Arc::new(hub::Fetcher::from_env()));
     let count = a.inputs.len();
     let started = Instant::now();
     let results: Mutex<Vec<FileResult>> = Mutex::new(Vec::with_capacity(a.inputs.len()));
@@ -467,6 +468,13 @@ fn report(e: Event, last_pct: &mut usize) {
         }
         // The writer runs alongside the next file's separation.
         Event::Writing { path } => eprintln!("writing {}", path.display()),
+        Event::Downloading { model, done, total } => {
+            eprint!("\rdownloading {}: {} / {}   ", model.display(), gib(done), gib(total));
+            if done == total {
+                eprintln!();
+            }
+            let _ = std::io::stderr().flush();
+        }
         Event::Planned { estimate, budget, runs_per_chunk, batch } => {
             let batch = batch.map(|b| format!("batch {b}, ")).unwrap_or_default();
             eprintln!("plan: {batch}{runs_per_chunk} runs per chunk, memory bound {} of {} available", gib(estimate), gib(budget))

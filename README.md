@@ -14,7 +14,7 @@ Status: Phases 0–6 done, plus a Windows portable build: MDX-Net, BS-Roformer (
 
 ## Download (Windows)
 
-Portable zip on the [Releases](https://github.com/FuouM/Sabitori/releases) page: unzip anywhere, run `sabitori.exe`, then **Models → Download models…** (converted models on Hugging Face: [FuouM/Sabitori_UVR](https://huggingface.co/FuouM/Sabitori_UVR)). Settings and models stay in the app's folder.
+Portable zip on the [Releases](https://github.com/FuouM/Sabitori/releases) page: unzip anywhere, run `sabitori.exe`, then pick a model in the model list: it downloads when you first separate with it, only the parts your GPU backend runs (converted models on Hugging Face: [FuouM/Sabitori_UVR](https://huggingface.co/FuouM/Sabitori_UVR)). **Models → Manage models…** downloads models ahead of time and deletes them. Settings and models stay in the app's folder.
 
 ## Setup (Windows)
 
@@ -28,7 +28,7 @@ npm install
 .\dev.ps1                           # run the app
 ```
 
-Sabitori runs the models in its models folder (**Models → Models folder…**, `models\` next to the executable by default); no Ultimate Vocal Remover install is needed to run them. **Models → Download models…** fetches converted models (`sabitori-cli download` does the same). To import from an existing UVR install, pick its folder with **Models → UVR folder…** (or set `SABITORI_UVR_DIR`) and open **Models → Import models…**. MDX-Net (`.onnx`) models import instantly: Sabitori copies them unchanged next to UVR's parameters for them (`sabitori-cli package-mdx --uvr-dir <UVR folder>` does all of them). BS-Roformer, Mel-Band Roformer, SCNet, MDX23C and Bandit checkpoints (`.ckpt`) and VR Architecture models (`.pth`) import once converted to ONNX on your machine:
+Sabitori runs the models in its models folder (**Models → Models folder…**, `models\` next to the executable by default); no Ultimate Vocal Remover install is needed to run them. The model list also shows the hub's converted models that are not downloaded yet: picking one fetches its manifest (a few KB), and its first job downloads the graphs its plan runs on the chosen backend (`sabitori-cli separate` does the same). **Models → Manage models…** downloads models ahead of time, one backend's graphs or all of them (`sabitori-cli download [--backend B]`), and deletes models. To import from an existing UVR install, pick its folder with **Models → UVR folder…** (or set `SABITORI_UVR_DIR`) and open **Models → Import models…**. MDX-Net (`.onnx`) models import instantly: Sabitori copies them unchanged next to UVR's parameters for them (`sabitori-cli package-mdx --uvr-dir <UVR folder>` does all of them). BS-Roformer, Mel-Band Roformer, SCNet, MDX23C and Bandit checkpoints (`.ckpt`) and VR Architecture models (`.pth`) import once converted to ONNX on your machine:
 
 ```powershell
 cd tools; uv sync --python 3.12; cd ..                     # converter env (needs uv; installs CUDA torch)

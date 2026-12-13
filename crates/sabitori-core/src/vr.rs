@@ -157,7 +157,7 @@ impl Manifest {
     }
 
     /// Graph, activation bound per batch item, weight bytes on `backend`.
-    fn for_backend(&self, backend: Backend) -> (&str, StageMemory, u64) {
+    pub(crate) fn for_backend(&self, backend: Backend) -> (&str, StageMemory, u64) {
         match (backend, &self.onnx_webgpu) {
             (Backend::Webgpu, Some(g)) => (g, self.webgpu_memory.unwrap_or(self.memory), self.webgpu_weights.unwrap_or(self.weights)),
             _ => (&self.onnx, self.memory, self.weights),

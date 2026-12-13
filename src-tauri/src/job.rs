@@ -26,6 +26,7 @@ use std::{
 use sabitori_core::{
     apollo,
     encode::OutputFormat,
+    hub::Fetcher,
     mdx::MdxOptions,
     recipe::{Chain, ModelOptions, Recipe},
     separate::{Feed, FileError, FileResult, Job, QueueEvent, Separator, StemChoice},
@@ -415,7 +416,7 @@ impl Jobs {
                 let _priority = PriorityScope::set(job.priority);
                 let end = match slot.lock() {
                     Ok(mut guard) => {
-                        let separator = guard.get_or_insert_with(|| Separator::new(rt));
+                        let separator = guard.get_or_insert_with(|| Separator::new(rt).with_fetcher(Arc::new(Fetcher::from_env())));
                         let end = work(&queue, &*sink, separator, &engine_job);
                         if !job.keep_loaded {
                             separator.unload();

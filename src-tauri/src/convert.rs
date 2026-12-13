@@ -601,6 +601,7 @@ mod tests {
                 .iter()
                 .map(|&w| catalog::Converted {
                     dir: PathBuf::from(format!("w{w}")),
+                    bytes: 0,
                     dim_t: w,
                     model_type: "VR v5.1".into(),
                     stems: Vec::new(),

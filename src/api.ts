@@ -51,7 +51,7 @@ export interface CatalogModel {
   /** The export the engine loads; null = no runnable export (a VR model with only the deverb/denoise chain's window). */
   runPath: string | null;
   /** Exports; `dimT`: MDX-C segment, VR window, Apollo chunk seconds, 0 for MDX-Net. */
-  converted: { dir: string; dimT: number; modelType: string; stems: string[] }[];
+  converted: { dir: string; bytes: number; dimT: number; modelType: string; stems: string[] }[];
   /** UVR's `ModelData.primary_stem` (MDX-Net: model data; MDX-C: target, first of two instruments, else "All Stems"; VR: parameters);
    * null = no runnable export, or Apollo. */
   primaryStem: string | null;
@@ -172,6 +172,8 @@ export type EngineEvent =
   | { type: "decoding"; input: string }
   | { type: "separating"; input: string; done: number; total: number }
   | { type: "writing"; path: string }
+  /** The graphs `model` runs on this backend were missing: `done` of `total` bytes fetched from the hub before its load. */
+  | { type: "downloading"; model: string; done: number; total: number }
   | { type: "vram"; usage: number; budget: number; limit: number }
   /** `batch`: chunks/windows per run of a batched model (MDX-Net, VR): the asked batch or the largest smaller one whose bound fits; null for staged models. */
   | { type: "planned"; estimate: number; budget: number; runsPerChunk: number; batch: number | null };
@@ -230,6 +232,11 @@ export function vramHeadroom(budget: number): number {
 
 export function formatGb(bytes: number): string {
   return `${(bytes / GIB).toFixed(1)} GB`;
+}
+
+/** File sizes: GB with two decimals from 1 GB, else whole MB (at least 1). */
+export function formatBytes(bytes: number): string {
+  return bytes >= GIB ? `${(bytes / GIB).toFixed(2)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
 }
 
 export function errorText(e: unknown): string {

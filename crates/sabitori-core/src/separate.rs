@@ -179,6 +179,13 @@ pub enum Event {
     Writing {
         path: PathBuf,
     },
+    /// `done` of `total` bytes of the graphs `model` runs on this backend, fetched from the hub
+    /// before its load (they were not in the models dir).
+    Downloading {
+        model: PathBuf,
+        done: u64,
+        total: u64,
+    },
     /// After a model load and after every model run: `usage` is the peak
     /// since the previous event (sampled every 2 ms), `limit` what the job may use.
     Vram {
@@ -432,11 +439,24 @@ fn model_kind(dir: &Path) -> Kind {
 pub struct Separator {
     rt: Arc<Runtime>,
     model: Option<(ModelKey, Loaded)>,
+    /// Fetches graphs a model's plan runs that are not in the models dir; `None`: such a model
+    /// fails to load.
+    fetcher: Option<Arc<Fetcher>>,
 }
+
+/// [`Event::Downloading`] at most this often (and always the last one).
+const DOWNLOAD_EVENT_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl Separator {
     pub fn new(rt: Arc<Runtime>) -> Self {
-        Self { rt, model: None }
+        Self { rt, model: None, fetcher: None }
+    }
+
+    /// Lets loads fetch the graphs a model's plan runs from the hub when they are missing
+    /// ([`Fetcher`]): exports installed by their manifest alone, or for another backend.
+    pub fn with_fetcher(mut self, fetcher: Arc<Fetcher>) -> Self {
+        self.fetcher = Some(fetcher);
+        self
     }
 
     /// Drops the loaded model and its device memory.
@@ -921,24 +941,23 @@ impl Separator {
             return Ok(());
         }
         self.model = None;
+        let memory = run.memory;
+        let budget = memory.model_budget()?;
+        self.fetch_missing(run, path, s.backend, budget)?;
         let load = profile::span("load");
         (run.events)(Event::LoadingModel { model: path.to_owned() });
-        let memory = run.memory;
         let m = match kind {
             Kind::Mdxc => {
-                let budget = memory.model_budget()?;
                 let m = MdxcModel::load(&self.rt, path, s, &memory.guard, budget)?;
                 (run.events)(Event::Planned { estimate: m.plan.estimate, budget, runs_per_chunk: m.runs_per_chunk(), batch: None });
                 Loaded::Mdxc(Box::new(m))
             }
             Kind::Vr => {
-                let budget = memory.model_budget()?;
                 let m = VrModel::load(&self.rt, path, s, &memory.guard, job.options.vr.batch, budget)?;
                 (run.events)(Event::Planned { estimate: m.estimate, budget, runs_per_chunk: 1, batch: Some(m.batch) });
                 Loaded::Vr(Box::new(m))
             }
             Kind::Apollo => {
-                let budget = memory.model_budget()?;
                 let m = ApolloModel::load(&self.rt, path, s, &memory.guard, budget)?;
                 (run.events)(Event::Planned {
                     estimate: m.model.plan.estimate,
@@ -949,7 +968,6 @@ impl Separator {
                 Loaded::Apollo(Box::new(m))
             }
             Kind::Mdx => {
-                let budget = memory.model_budget()?;
                 let m = MdxModel::load(&self.rt, path, s, job.options.mdx.batch, budget)?;
                 (run.events)(Event::Planned { estimate: m.estimate, budget, runs_per_chunk: 1, batch: Some(m.batch) });
                 Loaded::Mdx(m)
@@ -959,6 +977,29 @@ impl Separator {
         self.model = Some((key, m));
         memory.check(run.events)?;
         run.checkpoint()
+    }
+
+    /// Fetches the graphs the model at `path` runs on `backend` within `budget` (the plan its load
+    /// picks) when they are not in its folder. A cancel or memory trip stops the download.
+    fn fetch_missing(&self, run: &mut FileRun, path: &Path, backend: Backend, budget: u64) -> Result<()> {
+        let missing = Fetcher::missing(path, &catalog::run_files(path, backend, budget)?);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let Some(fetcher) = &self.fetcher else {
+            bail!("{}: {} missing; download the model again", path.display(), missing.join(", "));
+        };
+        let memory = run.memory;
+        let guard = &memory.guard;
+        let mut last: Option<Instant> = None;
+        let progress = |p: hub::Progress| {
+            if p.done < p.total && last.is_some_and(|t| t.elapsed() < DOWNLOAD_EVENT_EVERY) {
+                return;
+            }
+            last = Some(Instant::now());
+            (run.events)(Event::Downloading { model: path.to_owned(), done: p.done, total: p.total });
+        };
+        fetcher.fetch(path, &missing, progress, &|| guard.check().is_err()).map_err(|e| guard.explain(e))
     }
 
     /// Runs the model at `path` on `src`: its raw output before UVR's stem logic.

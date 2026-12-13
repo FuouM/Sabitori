@@ -173,6 +173,15 @@
   .st-import-family {
     margin: 8px 0 2px;
   }
+  .st-manage-scope {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .st-manage-disk {
+    margin-right: auto;
+  }
   .st-import-progress {
     display: flex;
     align-items: center;

@@ -15,12 +15,13 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
+use yojin::{plan::DoesNotFit, runtime::Backend};
 
 use crate::{
     apollo,
     audio::MODEL_RATE,
     mdx::{self, Package},
-    mdxc::{MANIFEST, Manifest},
+    mdxc::{self, MANIFEST, Manifest},
     uvr, vr,
 };
 
@@ -63,6 +64,9 @@ impl Family {
 #[serde(rename_all = "camelCase")]
 pub struct Converted {
     pub dir: PathBuf,
+    /// Bytes of its files in the models dir (a hub export may lack the graphs a backend fetches
+    /// when it first runs them).
+    pub bytes: u64,
     /// MDX-C: the segment's frame count; VR: the window size; Apollo: the chunk size in seconds;
     /// MDX-Net: 0.
     pub dim_t: usize,
@@ -164,19 +168,27 @@ pub fn ort_cache_dir() -> Result<PathBuf> {
     Ok(models_dir()?.join(".ortcache"))
 }
 
+/// Bytes of the files in `dir` (one level: exports are flat).
+fn dir_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
+        .unwrap_or(0)
+}
+
 /// One export folder: its family, source file and hash, and what it offers.
 fn read_export(dir: PathBuf) -> Result<(Family, String, String, Converted)> {
+    let bytes = dir_bytes(&dir);
     if let Ok(p) = Package::read(&dir) {
         let primary_stem = p.params()?.primary_stem;
         let stems = vec![primary_stem.clone(), uvr::secondary_stem(&primary_stem)];
-        let c = Converted { dir, dim_t: 0, model_type: Family::MdxNet.label().into(), stems, primary_stem, mdx_stems: Vec::new() };
+        let c = Converted { dir, bytes, dim_t: 0, model_type: Family::MdxNet.label().into(), stems, primary_stem, mdx_stems: Vec::new() };
         return Ok((Family::MdxNet, p.source.file, p.source.hash, c));
     }
     if let Ok(m) = vr::Manifest::read(&dir) {
         let kind = if m.vr51 { "VR v5.1" } else { "VR v5" };
         let primary_stem = m.primary_stem.clone();
         let stems = vec![m.primary_stem, m.secondary_stem];
-        let c = Converted { dir, dim_t: m.window, model_type: kind.into(), stems, primary_stem, mdx_stems: Vec::new() };
+        let c = Converted { dir, bytes, dim_t: m.window, model_type: kind.into(), stems, primary_stem, mdx_stems: Vec::new() };
         return Ok((Family::Vr, m.source.file, m.source.hash, c));
     }
     let m = Manifest::read(&dir)?;
@@ -189,7 +201,7 @@ fn read_export(dir: PathBuf) -> Result<(Family, String, String, Converted)> {
         (None, _) => "All Stems".to_owned(),
     };
     let mdx_stems = m.target_instrument.clone().map_or(m.instruments, |t| vec![t]);
-    let c = Converted { dir, dim_t, model_type: m.model_type, stems: m.stems, primary_stem, mdx_stems };
+    let c = Converted { dir, bytes, dim_t, model_type: m.model_type, stems: m.stems, primary_stem, mdx_stems };
     Ok((if apollo { Family::Apollo } else { Family::MdxC }, m.source.file, m.source.hash, c))
 }
 
@@ -249,6 +261,54 @@ pub fn scan(models_dir: &Path) -> Result<Vec<CatalogModel>> {
         .collect();
     out.sort_by_key(|m| (m.family, m.name.to_lowercase()));
     Ok(out)
+}
+
+/// The graph files of the export in `dir` and the backends that may run each (in
+/// [`Backend::ALL`] order): an MDX-Net model every backend; a VR graph the backends it serves; an
+/// MDX-C or Apollo stage graph each backend through its variant, a coarse plan's graphs only that
+/// plan's backends. `manifest.json`, which every backend reads, is not listed.
+pub fn export_files(dir: &Path) -> Result<Vec<(String, Vec<Backend>)>> {
+    let mut files: Vec<(String, Vec<Backend>)> = Vec::new();
+    let mut add = |file: &str, b: Backend| match files.iter_mut().find(|(f, _)| f == file) {
+        Some((_, backends)) if !backends.contains(&b) => backends.push(b),
+        Some(_) => {}
+        None => files.push((file.to_owned(), vec![b])),
+    };
+    if let Ok(p) = Package::read(dir) {
+        Backend::ALL.into_iter().for_each(|b| add(&p.onnx, b));
+    } else if let Ok(m) = vr::Manifest::read(dir) {
+        Backend::ALL.into_iter().for_each(|b| add(m.for_backend(b).0, b));
+    } else {
+        let m = Manifest::read(dir)?;
+        for b in Backend::ALL {
+            for p in m.plans.iter().filter(|p| p.backends.contains(&b)) {
+                p.stages.iter().for_each(|s| add(s.for_backend(b).0, b));
+            }
+            m.stages.iter().for_each(|s| add(s.for_backend(b).0, b));
+        }
+    }
+    Ok(files)
+}
+
+/// The graph files the model in `dir` loads on `backend` when planned for `budget` bytes: for
+/// MDX-C and Apollo the plan its load picks ([`mdxc::Plan::fit`]), else the backend's graph.
+pub fn run_files(dir: &Path, backend: Backend, budget: u64) -> Result<Vec<String>> {
+    if let Ok(p) = Package::read(dir) {
+        return Ok(vec![p.onnx]);
+    }
+    if let Ok(m) = vr::Manifest::read(dir) {
+        return Ok(vec![m.for_backend(backend).0.to_owned()]);
+    }
+    let m = Manifest::read(dir)?;
+    let plan = mdxc::Plan::fit(&m, backend, budget).with_context(|| DoesNotFit(dir.to_owned()))?;
+    let mut files: Vec<String> = Vec::new();
+    for s in plan.stages(&m).0 {
+        let graph = s.for_backend(backend).0;
+        if !files.iter().any(|f| f == graph) {
+            files.push(graph.to_owned());
+        }
+    }
+    Ok(files)
 }
 
 /// UVR's fixed chain model `name` ([`CHAIN_MODELS`]) as its window-256 export in `models`

@@ -149,7 +149,7 @@ pub struct ManifestStage {
 
 impl ManifestStage {
     /// Graph, activation bound and weight bytes this stage uses on `backend`.
-    fn for_backend(&self, backend: Backend) -> (&str, StageMemory, u64) {
+    pub(crate) fn for_backend(&self, backend: Backend) -> (&str, StageMemory, u64) {
         match (backend, &self.onnx_webgpu, &self.onnx_directml) {
             (Backend::Webgpu, Some(g), _) => (g, self.webgpu_memory.unwrap_or(self.memory), self.webgpu_weights.unwrap_or(self.weights)),
             (Backend::Directml, _, Some(g)) => (g, self.memory, self.weights),
@@ -265,7 +265,7 @@ impl Plan {
     }
 
     /// The stage list this plan runs and whether DirectML fuses its graphs.
-    fn stages<'m>(&self, m: &'m Manifest) -> (&'m [ManifestStage], bool) {
+    pub(crate) fn stages<'m>(&self, m: &'m Manifest) -> (&'m [ManifestStage], bool) {
         match self.coarse {
             Some(k) => (&m.plans[k].stages, m.plans[k].dml_graph_fusion),
             None => (&m.stages, true),

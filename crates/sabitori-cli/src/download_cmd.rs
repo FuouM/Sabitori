@@ -1,8 +1,9 @@
 //! `download`: lists the hub's models and downloads their exports into the models dir.
+//! `export-files`: an export's graph files and the backends that run each.
 
 use std::{
     io::Write,
-    sync::atomic::AtomicBool,
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -13,7 +14,7 @@ use sabitori_core::{
     hub::{self, Hub, HubExport, HubModel, Progress},
 };
 use serde::Serialize;
-use yojin::guard::gib;
+use yojin::{guard::gib, runtime::Backend};
 
 #[derive(Args)]
 pub struct DownloadArgs {
@@ -31,6 +32,10 @@ pub struct DownloadArgs {
     /// Download the default export of every model on the hub.
     #[arg(long)]
     all: bool,
+    /// Only the graphs this backend may run (directml, webgpu, cpu). Default: every backend's.
+    /// A job fetches what its plan runs when it is missing, so this can be left to `separate`.
+    #[arg(long, value_parser = super::parse_backend, conflicts_with = "list")]
+    backend: Option<Backend>,
 }
 
 #[derive(Serialize)]
@@ -71,16 +76,19 @@ pub fn download(json: bool, a: DownloadArgs) -> Result<bool> {
     } else {
         a.names.iter().map(|name| pick(&index.models, name, a.variant)).collect::<Result<_>>()?
     };
-    let cancel = AtomicBool::new(false);
+    let select = |f: &hub::HubFile| a.backend.is_none_or(|b| f.used_by(b));
     let mut results = Vec::with_capacity(picked.len());
     for (i, (m, e)) in picked.iter().enumerate() {
         let label = format!("{} ({}, variant {})", m.name, e.dir, e.variant);
-        let (status, error) = if hub::installed(e, &models_dir) {
+        let installed = hub::installed(e, &models_dir);
+        let missing: u64 =
+            e.files.iter().filter(|f| select(f) && (!installed || !models_dir.join(&e.dir).join(&f.path).is_file())).map(|f| f.size).sum();
+        let (status, error) = if missing == 0 {
             eprintln!("[{}/{}] {label}: installed", i + 1, picked.len());
             (Status::Installed, None)
         } else {
-            eprintln!("[{}/{}] {label}: {}", i + 1, picked.len(), gib(e.size));
-            match hub.download(e, &models_dir, progress_printer(), &cancel) {
+            eprintln!("[{}/{}] {label}: {}", i + 1, picked.len(), gib(missing));
+            match hub.download(e, &models_dir, &select, progress_printer(), &|| false) {
                 Ok(()) => {
                     eprintln!("\r  done{:32}", "");
                     (Status::Downloaded, None)
@@ -101,6 +109,22 @@ pub fn download(json: bool, a: DownloadArgs) -> Result<bool> {
         );
     }
     Ok(ok)
+}
+
+/// Prints the graph files of the export in `dir` with the backends that may run each
+/// ([`catalog::export_files`]); `publish_hf.py` writes them into the hub index.
+pub fn export_files(json: bool, dir: &Path) -> Result<bool> {
+    let files = catalog::export_files(dir)?;
+    if json {
+        let files: Vec<_> = files.iter().map(|(path, backends)| serde_json::json!({ "path": path, "backends": backends })).collect();
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "dir": dir, "files": files }))?);
+        return Ok(true);
+    }
+    for (path, backends) in &files {
+        let names: Vec<&str> = backends.iter().map(|b| b.id()).collect();
+        println!("{path}  {}", names.join(", "));
+    }
+    Ok(true)
 }
 
 /// `name`'s export: `variant`, else the one the catalog runs. Names match case-insensitively.
@@ -147,9 +171,21 @@ fn list(json: bool, base: &str, models: Vec<HubModel>, models_dir: &std::path::P
         }
         println!("  {}  [{}]  by {}  license: {}", m.name, m.model_type.as_deref().unwrap_or("-"), m.author, m.license);
         for e in &m.exports {
-            let mark = if e.installed { "installed" } else { "-" };
+            let mark = match (e.installed, e.missing == hub::BackendBytes::default()) {
+                (false, _) => "-",
+                (true, true) => "installed",
+                (true, false) => "installed (graphs fetched when used)",
+            };
             let default = if e.default { " (default)" } else { "" };
-            println!("    variant {:<5} {:>9}  {mark}{default}", e.variant, gib(e.size));
+            let s = e.sizes;
+            println!(
+                "    variant {:<5} {:>9}  (DirectML {}, WebGPU {}, CPU {})  {mark}{default}",
+                e.variant,
+                gib(e.size),
+                gib(s.directml),
+                gib(s.webgpu),
+                gib(s.cpu)
+            );
         }
     }
     Ok(())

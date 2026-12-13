@@ -1,17 +1,41 @@
-/** "Download models" dialog: the hub's models by family with author, license, size and installed state, and the download run. */
+/**
+ * Models › Manage models: the hub's models by family with author, license, the size of what a backend runs and what
+ * is on disk, plus the exports in the models folder the hub does not carry (imports). Downloads fetch the graphs one
+ * backend runs (or every file); a model picked in the model list arrives by its manifest alone and its job fetches
+ * the graphs its plan runs. Delete removes export folders.
+ */
 import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from "solid-js";
-import { Banner, Button, EmptyState, Icon, IconText, ListItem, Loading as Spinner, Modal, ProgressBar } from "soulwindow/solid";
-import { FAMILY_LABELS, type Family } from "./api";
+import { Banner, Button, ConfirmDeleteButton, EmptyState, Icon, IconText, ListItem, Loading as Spinner, Modal, ProgressBar, Select } from "soulwindow/solid";
+import { errorText, FAMILY_LABELS, fileName, formatBytes, type Backend, type CatalogModel, type Family } from "./api";
 import { downloadApi, type DownloadEvent, type HubExport, type HubIndex, type HubModel } from "./downloadApi";
 
 /** VR's deverb/denoise chain window (`vr::DENOISER_WINDOW`): UVR-DeEcho-DeReverb and UVR-DeNoise-Lite carry a second export for it. */
 const CHAIN_WINDOW = 256;
 
-interface Row {
+/** Which files a download takes: one backend's graphs, or every file. */
+type Scope = Backend | "all";
+
+const SCOPE_OPTIONS: { value: Scope; label: string }[] = [
+  { value: "directml", label: "DirectML graphs" },
+  { value: "webgpu", label: "WebGPU graphs" },
+  { value: "cpu", label: "CPU graphs" },
+  { value: "all", label: "Every backend's graphs" },
+];
+
+interface HubRow {
   model: HubModel;
   export: HubExport;
   /** The chain's window-256 export (its own row). */
   chain: boolean;
+}
+
+/** An export in the models folder the hub does not list. */
+interface LocalRow {
+  dir: string;
+  name: string;
+  family: Family;
+  modelType: string;
+  bytes: number;
 }
 
 type RowState =
@@ -23,23 +47,19 @@ type RowState =
 
 type Outcome = Extract<DownloadEvent, { type: "end" }>;
 
-function errorText(e: unknown): string {
-  return typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e);
-}
-
-function bytes(n: number): string {
-  const gib = 1024 ** 3;
-  return n >= gib ? `${(n / gib).toFixed(2)} GB` : `${Math.max(1, Math.round(n / 1024 ** 2))} MB`;
-}
-
 /** The rows of one model: its default export, plus the chain's window-256 export when the hub has one. */
-function modelRows(m: HubModel): Row[] {
-  const rows: Row[] = [];
+function modelRows(m: HubModel): HubRow[] {
+  const rows: HubRow[] = [];
   const def = m.exports.find((e) => e.default);
   if (def) rows.push({ model: m, export: def, chain: false });
   const chain = m.family === "vr" ? m.exports.find((e) => e.variant === CHAIN_WINDOW && !e.default) : undefined;
   if (chain) rows.push({ model: m, export: chain, chain: true });
   return rows;
+}
+
+/** Bytes of `e` a download for `scope` takes, and of those the ones not on disk. */
+function scopeBytes(e: HubExport, scope: Scope): { size: number; missing: number } {
+  return scope === "all" ? { size: e.size, missing: e.missingTotal } : { size: e.sizes[scope], missing: e.missing[scope] };
 }
 
 function outcomeBanner(o: Outcome): { tone: "ok" | "warn" | "error"; text: string } {
@@ -49,19 +69,24 @@ function outcomeBanner(o: Outcome): { tone: "ok" | "warn" | "error"; text: strin
   return { tone: "ok", text: `Downloaded ${n}.` };
 }
 
-export interface DownloadProps {
+export interface ManageModelsProps {
   open: boolean;
-  /** A separation job is running: downloads wait for it. */
+  /** A separation job is running: downloads and deletes wait for it. */
   jobBusy: boolean;
+  /** The backend jobs run on: the default download scope. */
+  backend: Backend;
+  /** The models folder's exports (the app's catalog). */
+  catalog: readonly CatalogModel[];
   onClose: () => void;
-  /** Exports were added: the app's model list should rescan. */
+  /** Exports were added or removed: the app's model list should rescan. */
   onCatalogChanged: () => void;
 }
 
-export function Download(props: DownloadProps) {
+export function ManageModels(props: ManageModelsProps) {
   const [index, setIndex] = createSignal<HubIndex | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+  const [scope, setScope] = createSignal<Scope>(untrack(() => props.backend));
   const [picked, setPicked] = createSignal<ReadonlySet<string>>(new Set());
   const [running, setRunning] = createSignal(false);
   const [states, setStates] = createSignal<ReadonlyMap<string, RowState>>(new Map());
@@ -69,13 +94,34 @@ export function Download(props: DownloadProps) {
   const [result, setResult] = createSignal<Outcome | null>(null);
 
   const groups = createMemo(() => {
-    const by = new Map<Family, Row[]>();
+    const by = new Map<Family, HubRow[]>();
     for (const m of index()?.models ?? []) by.set(m.family, [...(by.get(m.family) ?? []), ...modelRows(m)]);
     return [...by];
   });
-  const rows = createMemo(() => groups().flatMap(([, r]) => r));
-  const missing = createMemo(() => rows().filter((r) => !r.export.installed));
-  const pickedSize = createMemo(() => rows().reduce((n, r) => (picked().has(r.export.dir) ? n + r.export.size : n), 0));
+  const hubRows = createMemo(() => groups().flatMap(([, r]) => r));
+  /** Every export folder the hub lists, installed or not (a local export of the same name is the hub's). */
+  const hubDirs = createMemo(() => new Set((index()?.models ?? []).flatMap((m) => m.exports.map((e) => e.dir))));
+  const localRows = createMemo<LocalRow[]>(() =>
+    index() === null
+      ? []
+      : props.catalog.flatMap((m) =>
+          m.converted
+            .filter((c) => !hubDirs().has(fileName(c.dir)))
+            .map((c) => ({ dir: fileName(c.dir), name: m.name, family: m.family, modelType: c.modelType, bytes: c.bytes })),
+        ),
+  );
+  const onDisk = createMemo(() => props.catalog.reduce((n, m) => n + m.converted.reduce((k, c) => k + c.bytes, 0), 0));
+  const toDownload = createMemo(() => hubRows().filter((r) => picked().has(r.export.dir) && scopeBytes(r.export, scope()).missing > 0));
+  const downloadSize = createMemo(() => toDownload().reduce((n, r) => n + scopeBytes(r.export, scope()).missing, 0));
+  /** Picked folders that exist in the models folder. */
+  const toDelete = createMemo(() => [
+    ...hubRows()
+      .filter((r) => picked().has(r.export.dir) && r.export.installed)
+      .map((r) => r.export.dir),
+    ...localRows()
+      .filter((r) => picked().has(r.dir))
+      .map((r) => r.dir),
+  ]);
 
   async function load() {
     setLoading(true);
@@ -89,11 +135,13 @@ export function Download(props: DownloadProps) {
     }
   }
 
-  // Opening loads; a download's end reloads in its `end` handler.
+  // Opening loads and takes the current backend as the scope; a download's end reloads in its `end` handler.
   createEffect(
     () => props.open,
     (open) => {
-      if (open && !untrack(running)) void load();
+      if (!open || untrack(running)) return;
+      setScope(untrack(() => props.backend));
+      void load();
     },
   );
 
@@ -137,26 +185,25 @@ export function Download(props: DownloadProps) {
     return () => void off.then((f) => f());
   });
 
-  function toggle(r: Row) {
-    if (r.export.installed || running()) return;
+  function toggle(dir: string) {
+    if (running()) return;
     // Updater: two toggles in one frame both see the previous one (a read of `picked()` lags until the flush).
     setPicked((prev) => {
       const next = new Set(prev);
-      if (!next.delete(r.export.dir)) next.add(r.export.dir);
+      if (!next.delete(dir)) next.add(dir);
       return next;
     });
   }
 
   async function start() {
-    const dirs = missing()
-      .filter((r) => picked().has(r.export.dir))
-      .map((r) => r.export.dir);
+    const dirs = toDownload().map((r) => r.export.dir);
     if (dirs.length === 0 || running()) return;
     setError(null);
     setResult(null);
     setStates(new Map(dirs.map((d) => [d, { kind: "queued" } as RowState])));
     try {
-      await downloadApi.startDownload(dirs);
+      const s = scope();
+      await downloadApi.startDownload(dirs, s === "all" ? null : s);
       setRunning(true);
     } catch (e) {
       setStates(new Map());
@@ -164,12 +211,26 @@ export function Download(props: DownloadProps) {
     }
   }
 
-  function leading(r: Row) {
-    if (r.export.installed) return <Icon name="check-circle" />;
-    return <Icon name={picked().has(r.export.dir) ? "check-square" : "square"} />;
+  async function remove() {
+    const dirs = toDelete();
+    if (dirs.length === 0) return;
+    setError(null);
+    setResult(null);
+    try {
+      await downloadApi.deleteExports(dirs);
+    } catch (e) {
+      setError(errorText(e));
+    }
+    setPicked(new Set<string>());
+    setStates(new Map());
+    props.onCatalogChanged();
+    void load();
   }
 
-  function status(r: Row) {
+  const check = (dir: string) => <Icon name={picked().has(dir) ? "check-square" : "square"} />;
+
+  /** What is on disk for the scope, or the row's download progress. */
+  function hubStatus(r: HubRow) {
     const s = states().get(r.export.dir);
     switch (s?.kind) {
       case "running":
@@ -182,34 +243,46 @@ export function Download(props: DownloadProps) {
         return <span class="st-convert-err">{s.message}</span>;
       case "cancelled":
         return <span class="ds-muted">Cancelled; resumes next time</span>;
-      default:
-        return null;
     }
+    if (!r.export.installed) return <span class="ds-muted">Not downloaded</span>;
+    const { missing } = scopeBytes(r.export, scope());
+    if (missing === 0) return <IconText icon={<Icon name="check-circle" />}>Ready</IconText>;
+    return (
+      <span class="ds-muted" title="A job downloads the graphs its plan runs when it starts">
+        {formatBytes(missing)} not downloaded
+      </span>
+    );
   }
+
+  const scopeLabel = () => SCOPE_OPTIONS.find((o) => o.value === scope())?.label ?? "";
 
   return (
     <Modal
       open={props.open}
-      width={760}
-      title="Download models"
+      width={800}
+      title="Manage models"
       onClose={props.onClose}
       footer={
         <>
-          <Button
-            text="Select all"
-            disabled={running() || missing().length === 0}
-            onClick={() => setPicked(new Set(missing().map((r) => r.export.dir)))}
-          />
+          <span class="ds-muted st-manage-disk">On disk: {formatBytes(onDisk())}</span>
           <Button text="Clear" disabled={running() || picked().size === 0} onClick={() => setPicked(new Set<string>())} />
           <Button text="Refresh" title="Fetch the model list again" disabled={running() || loading()} onClick={() => void load()} />
+          <ConfirmDeleteButton
+            text={`Delete${toDelete().length ? ` (${toDelete().length})` : ""}`}
+            confirmText={`Delete ${toDelete().length}?`}
+            title="Delete the picked models' folders from the models folder"
+            disabled={running() || props.jobBusy || toDelete().length === 0}
+            onConfirm={remove}
+          />
           <Show
             when={running()}
             fallback={
               <Button
                 variant="primary"
                 icon={<Icon name="cloud-arrow-down" />}
-                text={`Download${picked().size ? ` (${picked().size}, ${bytes(pickedSize())})` : ""}`}
-                disabled={picked().size === 0 || props.jobBusy}
+                text={`Download${toDownload().length ? ` (${toDownload().length}, ${formatBytes(downloadSize())})` : ""}`}
+                title={`Downloads the picked models' ${scopeLabel()}`}
+                disabled={toDownload().length === 0 || props.jobBusy}
                 onClick={() => void start()}
               />
             }
@@ -221,9 +294,22 @@ export function Download(props: DownloadProps) {
       }
     >
       <div class="st-import">
+        <div class="st-manage-scope">
+          <span>Download</span>
+          <Select
+            aria-label="Files to download"
+            value={scope()}
+            options={SCOPE_OPTIONS}
+            disabled={running()}
+            onChange={(v) => setScope(v)}
+          />
+          <span class="ds-muted">
+            Models picked in the model list download their graphs for the job's backend when they first run.
+          </span>
+        </div>
         <Show when={props.jobBusy && !running()}>
           <Banner tone="info" icon="hourglass-split">
-            A separation job is running; download models when it ends.
+            A separation job is running; download or delete models when it ends.
           </Banner>
         </Show>
         <Show when={error()}>
@@ -257,28 +343,39 @@ export function Download(props: DownloadProps) {
                 <For each={familyRows}>
                   {(r) => (
                     <ListItem
-                      leading={leading(r)}
+                      leading={check(r.export.dir)}
                       title={<div>{r.chain ? `${r.model.name} · window ${r.export.variant} (deverb/denoise chain)` : r.model.name}</div>}
                       body={
                         <div class="ds-muted">
-                          {[r.model.modelType, `by ${r.model.author}`, `license: ${r.model.license}`, bytes(r.export.size)]
+                          {[r.model.modelType, `by ${r.model.author}`, `license: ${r.model.license}`, formatBytes(scopeBytes(r.export, scope()).size)]
                             .filter(Boolean)
                             .join(" · ")}
                         </div>
                       }
-                      actions={
-                        <Show when={states().has(r.export.dir)} fallback={r.export.installed ? <IconText icon={<Icon name="check-circle" />}>Installed</IconText> : null}>
-                          {status(r)}
-                        </Show>
-                      }
+                      actions={hubStatus(r)}
                       selected={picked().has(r.export.dir)}
-                      onClick={!r.export.installed && !running() ? () => toggle(r) : undefined}
+                      onClick={!running() ? () => toggle(r.export.dir) : undefined}
                     />
                   )}
                 </For>
               </>
             )}
           </For>
+          <Show when={localRows().length > 0}>
+            <div class="ds-label-sm st-import-family">In the models folder, not on the hub · {localRows().length}</div>
+            <For each={localRows()}>
+              {(r) => (
+                <ListItem
+                  leading={check(r.dir)}
+                  title={<div>{r.name}</div>}
+                  body={<div class="ds-muted">{[FAMILY_LABELS[r.family], r.modelType, r.dir].join(" · ")}</div>}
+                  actions={<span class="ds-muted">{formatBytes(r.bytes)}</span>}
+                  selected={picked().has(r.dir)}
+                  onClick={!running() ? () => toggle(r.dir) : undefined}
+                />
+              )}
+            </For>
+          </Show>
         </div>
 
         <Show when={current()}>

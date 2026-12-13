@@ -81,8 +81,15 @@ pub enum DownloadEvent {
     End { downloaded: usize, failed: usize, cancelled: bool },
 }
 
-/// Downloads `exports` one after another; stops at a cancel.
-fn run_queue(models_dir: &Path, exports: &[(String, HubExport)], cancel: &AtomicBool, emit: &dyn Fn(DownloadEvent)) -> DownloadEvent {
+/// Downloads `exports` one after another (the graphs `backend` may run, else every file); stops
+/// at a cancel.
+fn run_queue(
+    models_dir: &Path,
+    exports: &[(String, HubExport)],
+    backend: Option<Backend>,
+    cancel: &AtomicBool,
+    emit: &dyn Fn(DownloadEvent),
+) -> DownloadEvent {
     let hub = Hub::from_env();
     let (mut downloaded, mut failed) = (0, 0);
     for (index, (name, e)) in exports.iter().enumerate() {
@@ -98,7 +105,8 @@ fn run_queue(models_dir: &Path, exports: &[(String, HubExport)], cancel: &Atomic
             last = Some(Instant::now());
             emit(DownloadEvent::Progress { dir: e.dir.clone(), done: p.done, total: p.total });
         };
-        match hub.download(e, models_dir, progress, cancel) {
+        let select = |f: &hub::HubFile| backend.is_none_or(|b| f.used_by(b));
+        match hub.download(e, models_dir, &select, progress, &|| cancel.load(Ordering::Relaxed)) {
             Ok(()) => {
                 downloaded += 1;
                 emit(DownloadEvent::Done { dir: e.dir.clone() });
@@ -116,23 +124,23 @@ fn run_queue(models_dir: &Path, exports: &[(String, HubExport)], cancel: &Atomic
     DownloadEvent::End { downloaded, failed, cancelled: false }
 }
 
-/// Downloads the given exports (`dir`s from the last `hub_index`) in the background; progress
-/// arrives as `download` events. Frees the model a separation job kept loaded first: its export
-/// folder may be replaced.
-#[tauri::command]
-pub fn start_download(app: AppHandle, state: State<'_, AppState>, exports: Vec<String>) -> Result<(), String> {
+/// The hub export `dir` and its model's name, from the last `hub_index`.
+fn hub_export(state: &AppState, dir: &str) -> Result<(String, HubExport), String> {
     let index =
         state.download.index.lock().map_err(|_| "download index lock poisoned")?.clone().ok_or("load the hub's model list first")?;
-    let items = exports
+    index
+        .models
         .iter()
-        .map(|dir| {
-            index
-                .models
-                .iter()
-                .find_map(|m| m.exports.iter().find(|e| &e.dir == dir).map(|e| (m.name.clone(), e.clone())))
-                .ok_or_else(|| format!("{dir} is not an export on the hub"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        .find_map(|m| m.exports.iter().find(|e| e.dir == dir).map(|e| (m.name.clone(), e.clone())))
+        .ok_or_else(|| format!("{dir} is not an export on the hub"))
+}
+
+/// Downloads the given exports (`dir`s from the last `hub_index`) in the background: the graphs
+/// `backend` may run, or every file when `backend` is `null`. Progress arrives as `download`
+/// events. Frees the model a separation job kept loaded first: its export folder may be replaced.
+#[tauri::command]
+pub fn start_download(app: AppHandle, state: State<'_, AppState>, exports: Vec<String>, backend: Option<Backend>) -> Result<(), String> {
+    let items = exports.iter().map(|dir| hub_export(&state, dir)).collect::<Result<Vec<_>, _>>()?;
     if items.is_empty() {
         return Err("no models selected".into());
     }
@@ -158,12 +166,61 @@ pub fn start_download(app: AppHandle, state: State<'_, AppState>, exports: Vec<S
             let emit = |e: DownloadEvent| {
                 let _ = app.emit("download", e);
             };
-            let end = run_queue(&models_dir, &items, &cancel, &emit);
+            let end = run_queue(&models_dir, &items, backend, &cancel, &emit);
             // Release the running marker before announcing the end, so the UI can start the next one at once.
             drop(cancel);
             emit(end);
         })
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Installs hub export `dir` by its manifest alone (a few KB) and returns its folder: the model
+/// lists and runs at once, and a job fetches the graphs its plan runs on its backend. Refuses a
+/// folder of that name already in the models dir (an installed or a local export).
+#[tauri::command]
+pub async fn install_model(state: State<'_, AppState>, dir: String) -> Result<String, String> {
+    let (_, export) = hub_export(&state, &dir)?;
+    let models_dir = catalog::models_dir().map_err(err)?;
+    let target = models_dir.join(&export.dir);
+    if target.exists() {
+        return Err(format!("{} already exists in the models folder", export.dir));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        Hub::from_env().download(&export, &models_dir, &|_| false, |_| {}, &|| false).map_err(err)?;
+        Ok::<_, String>(target.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Deletes export folders (`dir`: folder names in the models dir). Refuses while a job, download
+/// or conversion runs; frees the model a job kept loaded first.
+#[tauri::command]
+pub fn delete_exports(state: State<'_, AppState>, dirs: Vec<String>) -> Result<(), String> {
+    if state.download.is_running() || state.convert.is_running() {
+        return Err("a download or conversion is running".into());
+    }
+    if state.jobs.is_running() || state.jobs.unload().is_err() {
+        return Err("a separation job is running; delete models when it ends".into());
+    }
+    let models_dir = catalog::models_dir().map_err(err)?;
+    for dir in &dirs {
+        let plain = Path::new(dir).components().count() == 1 && !dir.is_empty() && !dir.contains(['/', '\\']) && dir != "." && dir != "..";
+        let path = models_dir.join(dir);
+        if !plain || !path.join(sabitori_core::mdxc::MANIFEST).is_file() {
+            return Err(format!("{dir} is not an export in the models folder"));
+        }
+    }
+    for dir in &dirs {
+        let path = models_dir.join(dir);
+        std::fs::remove_dir_all(&path).map_err(|e| format!("deleting {}: {e}", path.display()))?;
+        // A download of it that was cancelled.
+        let partial = models_dir.join(format!("{dir}{}", catalog::PARTIAL_SUFFIX));
+        if partial.is_dir() {
+            std::fs::remove_dir_all(&partial).map_err(|e| format!("deleting {}: {e}", partial.display()))?;
+        }
+    }
     Ok(())
 }
 

@@ -5,7 +5,7 @@
 import { createStore, For, onSettled, reconcile, Show } from "solid-js";
 import { Button, Icon, ListItem, ProgressBar } from "soulwindow/solid";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { api, errorText, fileName, type EngineEvent, type JobEvent, type QueueItem, type QueueSnapshot } from "./api";
+import { api, errorText, fileName, formatBytes, type EngineEvent, type JobEvent, type QueueItem, type QueueSnapshot } from "./api";
 
 /** Queue-row labels of the engine's `step` roles. */
 const STEP_LABELS: Record<Extract<EngineEvent, { type: "step" }>["role"], string> = {
@@ -23,6 +23,8 @@ interface Progress {
   total: number;
   /** Model and role of the current step; carries over until the next `step` event. */
   step?: string;
+  /** `done`/`total` are bytes (a model download). */
+  bytes?: boolean;
 }
 
 export interface Queue {
@@ -61,12 +63,13 @@ export function createQueue(modelName: (path: string) => string): Queue {
   });
 
   // Leaves on the draft (a store read lags its writes until the flush; a fresh row re-runs every reader of it).
-  const update = (id: number, stage: string, done: number, total: number, step?: string) =>
+  const update = (id: number, stage: string, done: number, total: number, step?: string, bytes = false) =>
     setProgress((p) => {
       const row = (p[id] ??= { stage, done, total });
       row.stage = stage;
       row.done = done;
       row.total = total;
+      row.bytes = bytes;
       if (step !== undefined) row.step = step;
     });
 
@@ -86,6 +89,7 @@ export function createQueue(modelName: (path: string) => string): Queue {
         else if (ev.type === "decoding") update(e.file, "Decoding", 0, 0);
         else if (ev.type === "separating") update(e.file, "Separating", ev.done, ev.total);
         else if (ev.type === "writing") update(e.file, "Writing", 1, 1);
+        else if (ev.type === "downloading") update(e.file, `Downloading ${modelName(ev.model)}`, ev.done, ev.total, undefined, true);
         break;
       }
       case "fileDone":
@@ -234,7 +238,7 @@ function ItemBody(props: { item: QueueItem; progress: Progress | undefined; paus
                 <ProgressBar thin value={p && p.total > 0 ? p.done / p.total : undefined} aria-label={stage} />
                 <span class="ds-muted sw-tabular">
                   {stage}
-                  {p && p.total > 0 ? ` ${p.done}/${p.total}` : ""}
+                  {p && p.total > 0 ? (p.bytes ? ` ${formatBytes(p.done)} / ${formatBytes(p.total)}` : ` ${p.done}/${p.total}`) : ""}
                 </span>
               </div>
             );

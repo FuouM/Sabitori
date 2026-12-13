@@ -1,10 +1,11 @@
 """Publish the converted models in the models dir to the Hugging Face model repo FuouM/Sabitori_UVR.
 
-    publish_hf.py [--models-dir DIR] [--stage DIR] [--dry-run] [--upload]
+    publish_hf.py [--models-dir DIR] [--cli EXE] [--stage DIR] [--dry-run] [--upload]
 
 Every export folder of the models dir (`<name>-t<dimT>` MDX-C, `<name>-w<window>` VR, `<name>-c<chunk>` Apollo,
 `<name>-mdx` MDX-Net; `.partial` folders and `.ortcache` are skipped) becomes `models/<dir>/` of the repo, listed in
-`index.json` (sha256 and size of every file) and the model card `README.md`. Author, source and license of each
+`index.json` (sha256 and size of every file, and for each graph the backends that may run it, from
+`sabitori-cli export-files`: Sabitori downloads only those) and the model card `README.md`. Author, source and license of each
 source checkpoint come from `tools/hf/models.json`. An export is refused (the run fails, nothing is staged) when its
 manifest is in an old format, lacks `uvrData`, or its source file has no `models.json` entry with the same hash.
 
@@ -20,6 +21,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -73,7 +75,15 @@ def describe(family, m):
     return m["dimT"], f"t{m['dimT']}", m["modelType"], list(m["stems"])
 
 
-def read_export(path, credits):
+def graph_backends(cli, path):
+    """{graph file: backends that may run it} of one export folder (`sabitori-cli export-files`)."""
+    out = subprocess.run([cli, "--json", "export-files", path], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise ValueError(f"export-files failed: {out.stderr.strip()}")
+    return {f["path"]: f["backends"] for f in json.loads(out.stdout)["files"]}
+
+
+def read_export(path, credits, cli):
     """(model key, model fields, export entry, manifest) of one export folder; ValueError says why it is refused."""
     name = os.path.basename(path)
     mpath = os.path.join(path, "manifest.json")
@@ -101,13 +111,19 @@ def read_export(path, credits):
     expected = export_dir_name(os.path.splitext(src["file"])[0], suffix)
     if name != expected:
         raise ValueError(f"folder name should be {expected}")
+    backends = graph_backends(cli, path)
     files = []
     for dirpath, dirnames, names in os.walk(path):
         dirnames.sort()
         for n in sorted(names):
             p = os.path.join(dirpath, n)
-            files.append({"path": os.path.relpath(p, path).replace(os.sep, "/"), "size": os.path.getsize(p),
-                          "sha256": sha256(p)})
+            rel = os.path.relpath(p, path).replace(os.sep, "/")
+            f = {"path": rel, "size": os.path.getsize(p), "sha256": sha256(p)}
+            if rel in backends:
+                f["backends"] = backends.pop(rel)
+            files.append(f)
+    if backends:
+        raise ValueError(f"the manifest names graphs the folder lacks: {', '.join(sorted(backends))}")
     files.sort(key=lambda f: f["path"])
     model = {
         "name": os.path.splitext(src["file"])[0],
@@ -124,7 +140,7 @@ def read_export(path, credits):
     return (family, src["file"]), model, export, m
 
 
-def build_index(models_dir, credits):
+def build_index(models_dir, credits, cli):
     """The repo's `index.json` and each export's manifest (by folder), or exits listing every refused export."""
     models, manifests, refused = {}, {}, []
     for name in sorted(os.listdir(models_dir)):
@@ -133,7 +149,7 @@ def build_index(models_dir, credits):
             continue
         log(f"hashing {name}")
         try:
-            key, model, export, manifest = read_export(path, credits)
+            key, model, export, manifest = read_export(path, credits, cli)
         except (ValueError, KeyError) as e:
             refused.append(f"{name}: {e if isinstance(e, ValueError) else f'manifest lacks {e}'}")
             continue
@@ -194,8 +210,9 @@ def readme(index, manifests, credits):
         "",
         "## Use",
         "",
-        "Sabitori downloads these models itself (the app's model download, or the CLI's `download` command): it reads "
-        "`index.json`, fetches each export folder into its models dir and checks every file's sha256. You do not need "
+        "Sabitori downloads these models itself (the app's model manager and model list, or the CLI's `download` "
+        "command): it reads `index.json`, fetches an export's manifest and the graphs its backend runs (`index.json` "
+        "lists the backends of each graph) into its models dir and checks every file's sha256. You do not need "
         "UVR installed. Each `models/<folder>` is one export: `manifest.json` (parameters, stems, memory plan, UVR's "
         "model data) plus its ONNX graphs. The graphs expect Sabitori's pre- and post-processing (STFT, chunking); "
         "they are not standalone separators.",
@@ -330,10 +347,20 @@ def push(stage_dir):
     print(f"uploaded: {info.commit_url}")
 
 
+def default_cli():
+    """The newest sabitori-cli build of the repo (target/release or target/debug), or None."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    exe = "sabitori-cli.exe" if os.name == "nt" else "sabitori-cli"
+    builds = [p for p in (os.path.join(root, "target", d, exe) for d in ("release", "debug")) if os.path.isfile(p)]
+    return max(builds, key=os.path.getmtime, default=None)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--models-dir", default=default_models_dir(),
                    help="models dir holding the exports (default: SABITORI_MODELS_DIR, else the repo's models/)")
+    p.add_argument("--cli", default=default_cli(),
+                   help="sabitori-cli executable for `export-files` (default: the repo's target/release, else target/debug)")
     p.add_argument("--stage", metavar="DIR", help="build the repo layout in DIR")
     p.add_argument("--dry-run", action="store_true", help="print what an upload would change on the remote")
     p.add_argument("--upload", action="store_true", help=f"push the staged DIR to {REPO} (needs --stage)")
@@ -346,7 +373,9 @@ def main():
         p.error("nothing to do: give --stage DIR, --dry-run or both")
     with open(MODELS_JSON, encoding="utf-8") as f:
         credits = json.load(f)["models"]
-    index, manifests = build_index(a.models_dir, credits)
+    if not a.cli or not os.path.isfile(a.cli):
+        p.error("no sabitori-cli: build it (cargo build --workspace) or give --cli EXE")
+    index, manifests = build_index(a.models_dir, credits, a.cli)
     if not index["models"]:
         raise SystemExit(f"no exports in {a.models_dir}")
     if a.stage:
