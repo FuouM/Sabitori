@@ -204,7 +204,19 @@ async fn waveform(state: State<'_, AppState>, path: PathBuf, columns: usize) -> 
     Ok(peaks)
 }
 
+/// WebView2's profile folder override (the app's UI cache and storage).
+const WEBVIEW_DATA_ENV: &str = "WEBVIEW2_USER_DATA_FOLDER";
+/// Where the portable app keeps it: next to the executable, never in `%LOCALAPPDATA%`.
+const WEBVIEW_DATA_DIR: &str = "webview";
+
 pub fn run() {
+    // An explicit folder (gui.ps1 sets one) wins.
+    if std::env::var_os(WEBVIEW_DATA_ENV).is_none()
+        && let Ok(dir) = sabitori_core::update::app_dir()
+    {
+        // SAFETY: no other thread runs yet; Tauri's runtime and the webview start below.
+        unsafe { std::env::set_var(WEBVIEW_DATA_ENV, dir.join(WEBVIEW_DATA_DIR)) };
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())

@@ -9,8 +9,8 @@
 //! do. Applying renames each replaced file to `<file>.sabitori-old` (Windows allows renaming a
 //! running executable or a loaded library), moves the new one in, removes files the release no
 //! longer has the same way and writes the new list; a failure moves everything back. The next
-//! start deletes the `.sabitori-old` files ([`cleanup`]). `settings.json` and the models folder are
-//! never part of a release.
+//! start deletes the `.sabitori-old` files ([`cleanup`]). `settings.json`, the models folder and
+//! the app's WebView2 profile (`webview/`) are never part of a release.
 
 use std::{
     fs,
@@ -43,8 +43,9 @@ pub const FORMAT: u32 = 1;
 const STAGING: &str = "update.partial";
 /// Suffix of a file an applied update replaced; deleted on the next start.
 const OLD_SUFFIX: &str = ".sabitori-old";
-/// Top-level names of the app folder that are never part of a release.
-const NOT_RELEASED: [&str; 5] = [MANIFEST, SIGNATURE, STAGING, "settings.json", "models"];
+/// Top-level names of the app folder that are never part of a release: the release list, the
+/// user's settings and models, and the app's WebView2 profile.
+const NOT_RELEASED: [&str; 6] = [MANIFEST, SIGNATURE, STAGING, "settings.json", "models", "webview"];
 
 /// `update.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
