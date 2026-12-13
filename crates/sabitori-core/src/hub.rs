@@ -373,7 +373,14 @@ impl Hub {
 
     /// Brings `path` to `file`'s size and sha256, resuming what is there. `advance` gets every byte
     /// counted towards the file (kept ones included).
-    fn fetch_file(&self, export: &HubExport, file: &HubFile, path: &Path, advance: &mut dyn FnMut(u64), cancel: &AtomicBool) -> Result<()> {
+    fn fetch_file(
+        &self,
+        export: &HubExport,
+        file: &HubFile,
+        path: &Path,
+        advance: &mut dyn FnMut(u64),
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let mut have = fs::metadata(path).map_or(0, |m| m.len());
         let mut hasher = Sha256::new();
         if have > file.size {
@@ -442,6 +449,60 @@ impl Hub {
             bail!("sha256 mismatch: got {sha}, the index says {}", file.sha256);
         }
         Ok(())
+    }
+}
+
+/// `<path>.partial`: where an in-place download writes a file until it is checked.
+fn partial_file(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(crate::catalog::PARTIAL_SUFFIX);
+    path.with_file_name(name)
+}
+
+/// Fetches the missing graphs of installed exports when a job's model needs them: the hub's
+/// index is read once, on the first fetch; an export with every needed file present never
+/// contacts the hub.
+pub struct Fetcher {
+    hub: Hub,
+    index: Mutex<Option<Arc<Index>>>,
+}
+
+impl Fetcher {
+    pub fn new(hub: Hub) -> Self {
+        Self { hub, index: Mutex::new(None) }
+    }
+
+    /// `SABITORI_HUB_URL`, else [`DEFAULT_HUB_URL`].
+    pub fn from_env() -> Self {
+        Self::new(Hub::from_env())
+    }
+
+    /// The files of `files` (relative to the export folder `dir`) that are not there.
+    pub fn missing(dir: &Path, files: &[String]) -> Vec<String> {
+        files.iter().filter(|f| !dir.join(f).is_file()).cloned().collect()
+    }
+
+    /// Downloads `files` of the export in `dir` from the hub (see [`Self::missing`]). The export
+    /// must be the hub's: its manifest is the index's for the folder's name.
+    pub fn fetch(&self, dir: &Path, files: &[String], progress: impl FnMut(Progress), cancel: &dyn Fn() -> bool) -> Result<()> {
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let models_dir = dir.parent().with_context(|| format!("{} has no parent folder", dir.display()))?;
+        let index = {
+            let mut cached = self.index.lock().map_err(|_| anyhow::anyhow!("hub index lock poisoned"))?;
+            match &*cached {
+                Some(i) => i.clone(),
+                None => cached.insert(Arc::new(self.hub.fetch_index()?)).clone(),
+            }
+        };
+        let export = index.models.iter().find_map(|m| m.exports.iter().find(|e| e.dir == name)).with_context(|| {
+            format!("{name}: {} missing, and the hub has no export of that name: convert or download it again", files.join(", "))
+        })?;
+        ensure!(
+            installed(export, models_dir),
+            "{name}: {} missing, and its manifest is not the hub's: download it again (Models › Manage models, or sabitori-cli download)",
+            files.join(", ")
+        );
+        self.hub.download(export, models_dir, &|f| files.contains(&f.path), progress, cancel)
     }
 }
 

@@ -33,8 +33,10 @@ use yojin::{
 use crate::{
     apollo::{self, ApolloModel},
     audio::{self, MODEL_RATE, Stereo},
+    catalog,
     encode::{self, OutputFormat},
     ensemble::{self, average_dual_sources},
+    hub::{self, Fetcher},
     mdx::{self, MdxModel, MdxParams},
     mdxc::{self, MdxcModel},
     recipe::{
