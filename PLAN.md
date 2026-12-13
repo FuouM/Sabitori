@@ -123,7 +123,7 @@ tools/               uv project: UVR→ONNX exporters, golden-output harness, DM
 
 The peak table comes from `sabitori-cli bench`. It sweeps model × backend × segment × batch and writes `peaks.json`, which ships with the app and can be regenerated locally.
 
-Presets (G = whole GB of OS budget − 4 GB, L = logical cores): Eco cap ⌊G/2⌋, ⌊L/4⌋ threads, batch 1, model unloaded after each job, below-normal priority; Balanced cap ⌊3G/4⌋, ⌊L/2⌋ threads, batch 2 if G ≥ 6, model kept loaded, below normal; Max no cap (budget − 4 GB), all threads, batch 4 if G ≥ 6 / 2 if G ≥ 3, kept loaded, normal. Caps are at least 1 GB, none below G = 2. Values are recomputed from the machine each time; editing any knob switches to Custom.
+Presets (G = whole GB of OS budget − headroom (a quarter of the budget, at least 1 GB), L = logical cores): Eco cap ⌊G/2⌋, ⌊L/4⌋ threads, batch 1, model unloaded after each job, below-normal priority; Balanced cap ⌊3G/4⌋, ⌊L/2⌋ threads, batch 2 if G ≥ 6, model kept loaded, below normal; Max no cap (budget − headroom), all threads, batch 4 if G ≥ 6 / 2 if G ≥ 3, kept loaded, normal. Caps are at least 1 GB, none below G = 2. Values are recomputed from the machine each time; editing any knob switches to Custom.
 
 ## Verification
 

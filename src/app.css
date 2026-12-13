@@ -210,7 +210,7 @@
   .st-vram-bar--tripped {
     border-color: var(--sys-error-text);
   }
-  /* The 4 GB the system keeps (and anything above a user cap): past the job limit. */
+  /* The headroom the system keeps (and anything above a user cap): past the job limit. */
   .st-vram-headroom {
     position: absolute;
     top: 0;

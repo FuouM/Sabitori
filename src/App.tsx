@@ -14,7 +14,7 @@ import {
   settledError,
   settledValue,
   type Settled,
-  VRAM_HEADROOM,
+  vramHeadroom,
   type Backend,
   fileName,
   isMultiStem,
@@ -64,7 +64,7 @@ interface Settings extends RecipeSettings, FamilySettings {
   cpuThreads: number;
   dmlGraphFusion: boolean;
   webgpuVulkan: boolean;
-  /** 0 = the most allowed: OS budget minus the 4 GB headroom. */
+  /** 0 = the most allowed: OS budget minus the headroom. */
   vramCapGb: number;
   batch: number;
   keepLoaded: boolean;
@@ -181,8 +181,11 @@ export function App(props: { saved: LoadedSettings }) {
   /** Pane sizes while a splitter drags; saved to the settings when it lets go. */
   const [queueWidth, setQueueWidth] = createSignal(settings.queueWidth);
   const [playerHeight, setPlayerHeight] = createSignal(settings.playerHeight);
-  /** The most a job may use: OS budget (else dedicated VRAM) minus the 4 GB headroom. */
-  const maxVram = () => Math.max(0, (vram()?.budget ?? adapterInfo()?.dedicated ?? 0) - VRAM_HEADROOM);
+  /** The most a job may use: OS budget (else dedicated VRAM) minus the headroom. */
+  const maxVram = () => {
+    const budget = vram()?.budget ?? adapterInfo()?.dedicated ?? 0;
+    return Math.max(0, budget - vramHeadroom(budget));
+  };
 
   const save = createSettingsSaver(setError);
   const update = (patch: Partial<Settings>) => {
@@ -305,7 +308,7 @@ export function App(props: { saved: LoadedSettings }) {
     const v = vram();
     if (!v || !gpu()) return null;
     const limit = jobLimit();
-    return { usage: v.usage, budget: v.budget, limit, capped: limit < v.budget - VRAM_HEADROOM, planBound: plan()?.bound ?? null, peak: peak(), trip: trip() };
+    return { usage: v.usage, budget: v.budget, limit, capped: limit < v.budget - vramHeadroom(v.budget), planBound: plan()?.bound ?? null, peak: peak(), trip: trip() };
   });
   const selectedQueueItem = createMemo(() => queue.snap.items.find((i) => i.id === selectedItem()));
   const player = createPlayer(selectedQueueItem);
@@ -872,7 +875,7 @@ export function App(props: { saved: LoadedSettings }) {
               </Show>
               <Row
                 label="Performance"
-                tip="How much of the machine a job may take: VRAM (always leaving 4 GB free; a job stops instead of spilling into shared memory), CPU threads, batch, keeping the model loaded and process priority. Eco, Balanced and Max derive them from this machine."
+                tip="How much of the machine a job may take: VRAM (always leaving a quarter of it, at least 1 GB, free; a job stops instead of spilling into shared memory, also when other programs take VRAM), CPU threads, batch, keeping the model loaded and process priority. Eco, Balanced and Max derive them from this machine."
               >
                 <SegmentedSwitch
                   aria-label="Performance"
@@ -887,7 +890,7 @@ export function App(props: { saved: LoadedSettings }) {
               </div>
               <Show when={settings.resourcePreset === "custom"}>
                 <Show when={gpu() && info()?.adapters}>
-                  <Row label="VRAM limit" tip="Always leaves 4 GB free. A job stops instead of spilling into shared memory.">
+                  <Row label="VRAM limit" tip="Always leaves a quarter of the OS budget (at least 1 GB) free. A job stops instead of spilling into shared memory, also when other programs take VRAM while it runs.">
                     <Select
                       aria-label="VRAM limit"
                       value={String(resources().vramCapGb)}

@@ -6,7 +6,7 @@ import { GIB, type Priority } from "./api";
 
 export type ResourcePreset = "eco" | "balanced" | "max" | "custom";
 
-/** The knobs a preset sets (`StartJob` fields; 0 = the most: OS budget minus 4 GB, every logical core). */
+/** The knobs a preset sets (`StartJob` fields; 0 = the most: OS budget minus the headroom, every logical core). */
 export interface Resources {
   vramCapGb: number;
   cpuThreads: number;
@@ -16,7 +16,7 @@ export interface Resources {
 }
 
 export interface Machine {
-  /** Whole GB a job may use: (OS budget, else dedicated VRAM, minus the 4 GB headroom) / 1 GiB, rounded down. */
+  /** Whole GB a job may use: (OS budget, else dedicated VRAM, minus the headroom) / 1 GiB, rounded down. */
   maxVramGb: number;
   /** Logical cores. */
   cores: number;

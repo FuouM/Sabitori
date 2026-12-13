@@ -1,0 +1,127 @@
+name: Release
+
+# Runs only on version tags (v0.1.0, ...) and by hand. A tag checks, builds the Windows portable zip and publishes
+# it as a GitHub release; a manual run stops at a workflow artifact.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check (fmt, clippy, tests, frontend)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version matches the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $v = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} but tauri.conf.json says $v" }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-check
+
+      - name: Runtime libraries (pinned, hash-checked)
+        shell: pwsh
+        run: ./.github/runtime.ps1
+
+      - run: npm ci
+      - run: npm run build
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  build:
+    name: Build and publish (Windows)
+    needs: check
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-dist
+
+      # package.ps1 loads the toolchain through env.ps1, which looks for .cargo\bin under SABITORI_RUST_DIR.
+      - name: Point the repo scripts at the runner's Rust
+        shell: pwsh
+        run: '"SABITORI_RUST_DIR=$env:USERPROFILE" >> $env:GITHUB_ENV'
+
+      - name: Runtime libraries (pinned, hash-checked)
+        shell: pwsh
+        run: ./.github/runtime.ps1
+
+      - run: npm ci
+
+      - name: Portable zip (app + CLI, dist profile)
+        shell: pwsh
+        run: ./package.ps1
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem release/*.zip | ForEach-Object {
+            "$((Get-FileHash -Algorithm SHA256 $_).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content -Encoding ascii release/checksums.txt
+          Get-Content release/checksums.txt
+
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release/*.zip
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Sabitori ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          files: |
+            release/*.zip
+            release/checksums.txt
+
+      - name: Workflow artifact (manual runs)
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sabitori-windows
+          path: |
+            release/*.zip
+            release/checksums.txt

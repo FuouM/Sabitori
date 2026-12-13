@@ -1,5 +1,5 @@
 /**
- * VRAM meter: the process's usage against the job limit (OS budget minus the 4 GB headroom, or the user's cap) on a
+ * VRAM meter: the process's usage against the job limit (OS budget minus the headroom, or the user's cap) on a
  * scale of the OS budget, with the loaded model's planned bound and the job's peak as marks.
  */
 import { Show } from "solid-js";
@@ -24,7 +24,7 @@ export interface VramReading {
 export function VramMeter(props: { reading: VramReading }) {
   const r = () => props.reading;
   const pct = (bytes: number) => `${Math.min(100, (bytes / Math.max(1, r().budget)) * 100).toFixed(2)}%`;
-  const limitText = () => `${formatGb(r().limit)} (${r().capped ? "your cap" : "OS budget − 4 GB"})`;
+  const limitText = () => `${formatGb(r().limit)} (${r().capped ? "your cap" : "OS budget − headroom"})`;
   const summary = () =>
     [
       `Using ${formatGb(r().usage)}`,

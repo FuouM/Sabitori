@@ -5,10 +5,16 @@
 錆取り — a Rust rewrite of [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui): fast, resource-bounded vocal and stem separation.
 
 - **Backends:** DirectML (Windows), WebGPU via Dawn (Windows, Linux, macOS), CPU — all through ONNX Runtime. No silent fallbacks.
-- **Resource control:** choose the GPU, cap VRAM, set CPU threads. Sabitori always leaves 4 GB of VRAM and 4 GB of RAM free: large models are split into slices sized to fit, and a job that would go past either limit is stopped at once instead of spilling into system memory.
+- **Resource control:** choose the GPU, cap VRAM, set CPU threads. Sabitori always leaves a quarter of the VRAM budget (at least 1 GB) and 4 GB of RAM free: large models are split into slices sized to fit, and a job that would go past either limit, or whose VRAM other programs take while it runs, is stopped at once instead of spilling into system memory.
 - **Surfaces:** Tauri desktop app (Solid + [soulwindow](https://github.com/FuouM/soulwindow)) and `sabitori-cli` with JSON output for scripts and agents.
 
-Status: Phases 0–6 done, plus a Windows portable build: MDX-Net, BS-Roformer (v1 and v2), Mel-Band Roformer, SCNet, MDX23C, Bandit, VR Architecture and Apollo restoration (all but MDX-Net converted locally), in the CLI and (separation) the app, matching UVR's output to float rounding (Bandit and Apollo Vocal_Restore to the limit their float32 STFT sensitivity allows: see PLAN.md). See [PLAN.md](PLAN.md) for the roadmap and open items.
+![Sabitori: BS-Roformer ep 17 split into drums, bass, other and vocals, each stem on its own lane](assets/screenshot.png)
+
+Status: Phases 0–6 done, plus a Windows portable build: MDX-Net, BS-Roformer (v1 and v2), Mel-Band Roformer, SCNet, MDX23C, Bandit, VR Architecture and Apollo restoration, in the CLI and (separation) the app, matching UVR's output to float rounding (Bandit and Apollo Vocal_Restore to the limit their float32 STFT sensitivity allows: see PLAN.md). See [PLAN.md](PLAN.md) for the roadmap and open items.
+
+## Download (Windows)
+
+Portable zip on the [Releases](https://github.com/FuouM/Sabitori/releases) page: unzip anywhere, run `sabitori.exe`, then **Models → Download models…** (converted models on Hugging Face: [FuouM/Sabitori_UVR](https://huggingface.co/FuouM/Sabitori_UVR)). Settings and models stay in the app's folder.
 
 ## Setup (Windows)
 

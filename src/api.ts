@@ -223,8 +223,10 @@ export function fileName(path: string): string {
 }
 
 export const GIB = 1024 ** 3;
-/** VRAM always left free for the rest of the system (`gpu::Gpu::MIN_HEADROOM`). */
-export const VRAM_HEADROOM = 4 * GIB;
+/** VRAM a job leaves free under an OS budget: a quarter of it, at least 1 GB (`gpu::Gpu::headroom`). */
+export function vramHeadroom(budget: number): number {
+  return Math.max(GIB, Math.floor(budget / 4));
+}
 
 export function formatGb(bytes: number): string {
   return `${(bytes / GIB).toFixed(1)} GB`;
