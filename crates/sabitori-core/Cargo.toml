@@ -18,6 +18,7 @@ mp3lame-encoder.workspace = true
 md-5.workspace = true
 sha2.workspace = true
 ureq.workspace = true
+aws-lc-rs.workspace = true
 yojin.workspace = true
 
 [build-dependencies]

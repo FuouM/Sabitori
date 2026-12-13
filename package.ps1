@@ -2,7 +2,9 @@
 # The folder holds the app (UI embedded) and the CLI built with the `dist` profile, the ONNX Runtime DLLs
 # (..\yojin\download_ort.ps1 -Dest .), the Vulkan loader for `--vulkan`, the VC++ runtime DLLs those DLLs
 # import (app-local, from the installed Visual Studio's redistributable), LICENSE, THIRD-PARTY-NOTICES.txt
-# (notices.ps1), the runtime libraries' own license files in licenses\ and an empty models\ folder.
+# (notices.ps1), the runtime libraries' own license files in licenses\, an empty models\ folder and
+# update.json (every file with its size and sha256, for in-app updates; signed into update.json.sig when
+# SABITORI_UPDATE_KEY holds the release key, as on CI).
 # Copy it anywhere: settings.json and models\ live next to the exe. Model conversion needs a source checkout
 # (tools\.venv); the portable app says so in Models > Import models.
 param(
@@ -48,6 +50,8 @@ try {
     & "$PSScriptRoot\notices.ps1" -Out "$Out\THIRD-PARTY-NOTICES.txt"
 
     $version = (Get-Content "src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json).version
+    & "target\dist\sabitori-cli.exe" update-manifest $Out --version $version
+    if ($LASTEXITCODE -ne 0) { throw "update.json failed" }
     $zip = Join-Path (Split-Path $Out -Parent) "Sabitori-$version-windows-x64.zip"
     if (Test-Path $zip) { Remove-Item -Force $zip }
     tar.exe -a -c -f $zip -C (Split-Path $Out -Parent) (Split-Path $Out -Leaf)

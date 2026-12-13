@@ -9,7 +9,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
-use sabitori_core::catalog;
+use sabitori_core::{catalog, update};
 use serde::Serialize;
 use yojin::{
     calibrate::calibrate,
@@ -81,6 +81,27 @@ enum Command {
     ExportFiles {
         /// The export folder (holding manifest.json).
         dir: PathBuf,
+    },
+    /// Update this portable folder to the latest GitHub release: only the files that changed are
+    /// downloaded (SABITORI_UPDATE_URL overrides the release URL). Restart the app afterwards.
+    Update {
+        /// Only report what an update would download.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Write update.json for a portable folder (release builds), signed when SABITORI_UPDATE_KEY
+    /// holds the release key.
+    #[command(hide = true)]
+    UpdateManifest {
+        dir: PathBuf,
+        #[arg(long)]
+        version: String,
+    },
+    /// Make a new release signing key: the private seed goes to FILE, the public key to stdout.
+    #[command(hide = true)]
+    UpdateKeygen {
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Package UVR MDX-Net models into the models dir (`<name>-mdx/`: the .onnx copied as is plus a
     /// manifest with UVR's model data for it).
@@ -191,8 +212,64 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Models => models_cmd(cli.json),
         Command::Download(a) => download_cmd::download(cli.json, a),
         Command::ExportFiles { dir } => download_cmd::export_files(cli.json, &dir),
+        Command::Update { check } => update_cmd(cli.json, check),
+        Command::UpdateManifest { dir, version } => {
+            let key = std::env::var(update::KEY_ENV).ok().filter(|k| !k.trim().is_empty());
+            let m = update::write_release(&dir, &version, key.as_deref())?;
+            let signed = if key.is_some() { "signed" } else { "unsigned: no SABITORI_UPDATE_KEY" };
+            eprintln!("{}: {} files, version {version}, {signed}", dir.join(update::MANIFEST).display(), m.files.len());
+            Ok(true)
+        }
+        Command::UpdateKeygen { out } => {
+            anyhow::ensure!(!out.exists(), "{} exists; refusing to overwrite a key", out.display());
+            let (key, public) = update::keygen()?;
+            std::fs::write(&out, key)?;
+            println!("{public}");
+            Ok(true)
+        }
         Command::PackageMdx { models, uvr_dir } => package_mdx_cmd(cli.json, &models, uvr_dir.or_else(catalog::uvr_dir_from_env)),
     }
+}
+
+fn update_cmd(json: bool, check_only: bool) -> Result<bool> {
+    let dir = update::app_dir()?;
+    update::cleanup(&dir);
+    let updater = update::Updater::from_env();
+    let plan = updater.check(&dir)?;
+    if json && check_only {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(true);
+    }
+    if !plan.newer {
+        eprintln!("up to date: {} (latest release {})", plan.current, plan.latest);
+        return Ok(true);
+    }
+    eprintln!("{} -> {}: {} files, {}", plan.current, plan.latest, plan.files.len(), gib(plan.bytes));
+    for f in &plan.files {
+        eprintln!("  {}", f.path);
+    }
+    if check_only {
+        return Ok(true);
+    }
+    let mut last = std::time::Instant::now();
+    updater.download(
+        &plan,
+        &dir,
+        |p| {
+            if p.done == p.total || last.elapsed().as_millis() >= 200 {
+                last = std::time::Instant::now();
+                eprint!("\r  {} / {}   ", gib(p.done), gib(p.total));
+            }
+        },
+        &|| false,
+    )?;
+    eprintln!();
+    update::apply(&plan, &dir)?;
+    eprintln!("updated to {}; restart the app if it is running", plan.latest);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    }
+    Ok(true)
 }
 
 fn models_cmd(json: bool) -> Result<bool> {

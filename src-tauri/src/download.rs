@@ -17,6 +17,7 @@ use std::{
 use sabitori_core::{
     catalog,
     hub::{self, Cancelled, Hub, HubExport, Index, ListedModel},
+    update,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -222,6 +223,85 @@ pub fn delete_exports(state: State<'_, AppState>, dirs: Vec<String>) -> Result<(
             std::fs::remove_dir_all(&partial).map_err(|e| format!("deleting {}: {e}", partial.display()))?;
         }
     }
+    Ok(())
+}
+
+/// The latest release against this app folder: what an update would download.
+#[tauri::command]
+pub async fn update_check() -> Result<update::Plan, String> {
+    tauri::async_runtime::spawn_blocking(|| update::Updater::from_env().check(&update::app_dir()?))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum UpdateEvent {
+    /// Bytes of the update downloaded.
+    Progress { done: u64, total: u64 },
+    /// The update stopped; nothing was replaced.
+    Error { message: String },
+    /// The user cancelled; the downloaded files stay for the next try.
+    Cancelled,
+}
+
+/// Downloads the latest release's changed files in the background (`update` events), puts them in
+/// place, starts the new app and quits. Runs in the download slot: jobs, conversions and model
+/// downloads wait for it; `cancel_download` stops it.
+#[tauri::command]
+pub fn start_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let mut running = state.download.running.lock().map_err(|_| "download lock poisoned")?;
+    if running.as_ref().is_some_and(|c| Arc::strong_count(c) > 1) {
+        return Err("a download is running".into());
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    *running = Some(cancel.clone());
+    if state.convert.is_running() {
+        *running = None;
+        return Err("a model conversion is running; update when it ends".into());
+    }
+    if state.jobs.is_running() || state.jobs.unload().is_err() {
+        *running = None;
+        return Err("a separation job is running; update when it ends".into());
+    }
+    std::thread::Builder::new()
+        .name("sabitori-update".into())
+        .spawn(move || {
+            let emit = |e: UpdateEvent| {
+                let _ = app.emit("update", e);
+            };
+            let result = (|| -> anyhow::Result<std::path::PathBuf> {
+                let dir = update::app_dir()?;
+                let updater = update::Updater::from_env();
+                let plan = updater.check(&dir)?;
+                anyhow::ensure!(plan.newer, "Sabitori {} is up to date", plan.current);
+                let mut last: Option<Instant> = None;
+                let progress = |p: hub::Progress| {
+                    if p.done < p.total && last.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
+                        return;
+                    }
+                    last = Some(Instant::now());
+                    emit(UpdateEvent::Progress { done: p.done, total: p.total });
+                };
+                updater.download(&plan, &dir, progress, &|| cancel.load(Ordering::Relaxed))?;
+                update::apply(&plan, &dir)?;
+                Ok(dir)
+            })();
+            match result {
+                Ok(dir) => {
+                    // The new executable is in place under the old name; start it and leave.
+                    match std::process::Command::new(dir.join("sabitori.exe")).current_dir(&dir).spawn() {
+                        Ok(_) => app.exit(0),
+                        Err(e) => emit(UpdateEvent::Error { message: format!("updated; restart Sabitori to use it ({e})") }),
+                    }
+                }
+                Err(e) if e.downcast_ref::<Cancelled>().is_some() => emit(UpdateEvent::Cancelled),
+                Err(e) => emit(UpdateEvent::Error { message: format!("{e:#}") }),
+            }
+            drop(cancel);
+        })
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 

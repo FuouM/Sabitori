@@ -1,4 +1,4 @@
-import { affects, createMemo, createSignal, createStore, flush, isPending, onFlush, onSettled, reconcile, refresh, Show } from "solid-js";
+import { affects, createEffect, createMemo, createSignal, createStore, flush, isPending, onFlush, onSettled, reconcile, refresh, Show } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { Banner, Button, GroupBox, Icon, IconText, Loading as Spinner, ProgressBar, SegmentedSwitch, Select, Switch, type SelectOption } from "soulwindow/solid";
@@ -30,6 +30,7 @@ import {
 } from "./api";
 import { sw, swSignals } from "./theme";
 import { ManageModels } from "./ManageModels";
+import { Update } from "./Update";
 import { downloadApi, type HubIndex } from "./downloadApi";
 import { Models } from "./Models";
 import { createQueue, QueueList } from "./Queue";
@@ -81,6 +82,8 @@ interface Settings extends RecipeSettings, FamilySettings {
   mdxcStem: string;
   /** View › Model list: one list grouped by family, or a family select then a model select. */
   modelPicker: "flat" | "tiered";
+  /** Help › Check for updates at startup: look up the latest release once per start (off: only when asked). */
+  checkUpdates: boolean;
   /** Queue dock width and player lanes height, px (their splitters). */
   queueWidth: number;
   playerHeight: number;
@@ -150,6 +153,7 @@ export function App(props: { saved: LoadedSettings }) {
     modelsDir: "",
     mdxcStem: "",
     modelPicker: "flat",
+    checkUpdates: false,
     queueWidth: 300,
     playerHeight: 168,
     model: "",
@@ -183,6 +187,23 @@ export function App(props: { saved: LoadedSettings }) {
   const [dragging, setDragging] = createSignal(false);
   const [importOpen, setImportOpen] = createSignal(false);
   const [manageOpen, setManageOpen] = createSignal(false);
+  const [updateOpen, setUpdateOpen] = createSignal(false);
+  /** A newer release the startup check found. */
+  const [updateAvailable, setUpdateAvailable] = createSignal<string | null>(null);
+  // Only with Help › Check for updates at startup on: one look-up per start (or when it is switched on). A failed
+  // check (offline, a build from source) stays silent; Help › Check for updates… shows why.
+  let updateChecked = false;
+  createEffect(
+    () => settings.checkUpdates,
+    (on) => {
+      if (!on || updateChecked) return;
+      updateChecked = true;
+      downloadApi
+        .updateCheck()
+        .then((p) => setUpdateAvailable(p.newer ? p.latest : null))
+        .catch(() => {});
+    },
+  );
   /** A hub model picked in the model list whose manifest is being installed. */
   const [installing, setInstalling] = createSignal<string | null>(null);
   /** Pane sizes while a splitter drags; saved to the settings when it lets go. */
@@ -604,6 +625,13 @@ export function App(props: { saved: LoadedSettings }) {
                 checked: swSignals.theme() === id,
                 action: () => sw.setTheme(id),
               })),
+            ],
+          },
+          {
+            label: "Help",
+            items: [
+              { label: updateAvailable() ? `Update to ${updateAvailable()}…` : "Check for updates…", action: () => setUpdateOpen(true) },
+              { label: "Check for updates at startup", checked: settings.checkUpdates, action: () => update({ checkUpdates: !settings.checkUpdates }) },
             ],
           },
         ]}
@@ -1043,9 +1071,20 @@ export function App(props: { saved: LoadedSettings }) {
             </span>
           )}
         </Show>
-        <Show when={info()}>{(i) => <span class="daw-status-cell">v{i().version}</span>}</Show>
+        <Show when={info()}>
+          {(i) => (
+            <Show when={updateAvailable()} fallback={<span class="daw-status-cell">v{i().version}</span>}>
+              {(v) => (
+                <button type="button" class="daw-status-cell st-status-link" title="Help › Update" onClick={() => setUpdateOpen(true)}>
+                  v{i().version} · {v()} available
+                </button>
+              )}
+            </Show>
+          )}
+        </Show>
       </footer>
       <Models open={importOpen()} uvrDir={uvrDir()} jobBusy={busy()} onClose={() => setImportOpen(false)} onCatalogChanged={rescan} />
+      <Update open={updateOpen()} jobBusy={busy()} onClose={() => setUpdateOpen(false)} />
       <ManageModels
         open={manageOpen()}
         jobBusy={busy()}

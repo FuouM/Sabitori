@@ -31,6 +31,8 @@ md-5 = "0.10"
 sha2 = "0.10"
 # Model downloads (hub): blocking HTTP over rustls; no gzip (exports are binary, Range resumes need raw bytes).
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Update signatures (Ed25519): the crypto library rustls already links.
+aws-lc-rs = "1"
 # Builds the vendored libsamplerate (crates/sabitori-core/vendor).
 cc = "1"
 

@@ -89,23 +89,38 @@ jobs:
 
       - run: npm ci
 
+      # update.json lists every file of the portable folder; the release key signs it (update.json.sig).
       - name: Portable zip (app + CLI, dist profile)
         shell: pwsh
+        env:
+          SABITORI_UPDATE_KEY: ${{ secrets.SABITORI_UPDATE_KEY }}
         run: ./package.ps1
 
-      - name: Checksums
+      # In-app updates fetch single files: every file of the folder is also an asset, named as update.json says.
+      - name: Release assets and checksums
         shell: pwsh
         run: |
-          Get-ChildItem release/*.zip | ForEach-Object {
+          if ("${{ github.ref }}".StartsWith("refs/tags/") -and -not (Test-Path release/Sabitori/update.json.sig)) {
+            throw "update.json is unsigned: set the SABITORI_UPDATE_KEY secret"
+          }
+          $assets = New-Item -ItemType Directory -Force release/assets
+          Copy-Item release/*.zip, release/Sabitori/update.json $assets
+          if (Test-Path release/Sabitori/update.json.sig) { Copy-Item release/Sabitori/update.json.sig $assets }
+          $manifest = Get-Content release/Sabitori/update.json -Raw | ConvertFrom-Json
+          foreach ($f in $manifest.files) {
+            Copy-Item (Join-Path release/Sabitori $f.path) (Join-Path $assets $f.asset)
+          }
+          Get-ChildItem $assets -File | ForEach-Object {
             "$((Get-FileHash -Algorithm SHA256 $_).Hash.ToLowerInvariant())  $($_.Name)"
           } | Set-Content -Encoding ascii release/checksums.txt
+          Copy-Item release/checksums.txt $assets
           Get-Content release/checksums.txt
 
       - name: Attest build provenance
         if: startsWith(github.ref, 'refs/tags/')
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: release/*.zip
+          subject-path: release/assets/*
 
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/')
@@ -113,15 +128,11 @@ jobs:
         with:
           name: Sabitori ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
-          files: |
-            release/*.zip
-            release/checksums.txt
+          files: release/assets/*
 
       - name: Workflow artifact (manual runs)
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/upload-artifact@v4
         with:
           name: sabitori-windows
-          path: |
-            release/*.zip
-            release/checksums.txt
+          path: release/assets/*

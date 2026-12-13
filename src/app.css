@@ -173,6 +173,15 @@
   .st-import-family {
     margin: 8px 0 2px;
   }
+  /* A status-bar cell that opens a dialog (an available update). */
+  .st-status-link {
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    color: var(--sys-accent);
+    cursor: pointer;
+  }
   .st-manage-scope {
     display: flex;
     align-items: center;

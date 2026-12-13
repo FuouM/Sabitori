@@ -55,7 +55,28 @@ export type DownloadEvent =
   | { type: "cancelled"; dir: string }
   | { type: "end"; downloaded: number; failed: number; cancelled: boolean };
 
+/** What updating to the latest release takes (`sabitori_core::update::Plan`). */
+export interface UpdatePlan {
+  current: string;
+  latest: string;
+  /** `latest` is newer than `current`. */
+  newer: boolean;
+  /** Files to download (the release's files that differ from the app folder's). */
+  files: { path: string; asset: string; size: number; sha256: string }[];
+  removed: string[];
+  bytes: number;
+}
+
+export type UpdateEvent =
+  | { type: "progress"; done: number; total: number }
+  | { type: "error"; message: string }
+  | { type: "cancelled" };
+
 export const downloadApi = {
+  updateCheck: () => invoke<UpdatePlan>("update_check"),
+  /** Downloads and applies the update, then the app restarts; `update` events report it. `cancelDownload` stops it. */
+  startUpdate: () => invoke<void>("start_update"),
+  onUpdate: (fn: (e: UpdateEvent) => void): Promise<UnlistenFn> => listen<UpdateEvent>("update", (e) => fn(e.payload)),
   hubIndex: () => invoke<HubIndex>("hub_index"),
   /** `exports`: export dirs from the last `hubIndex`; `backend`: only the graphs it may run, null = every file. */
   startDownload: (exports: string[], backend: Backend | null) => invoke<void>("start_download", { exports, backend }),

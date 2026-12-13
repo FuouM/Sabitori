@@ -15,5 +15,8 @@ pub mod samplerate;
 pub mod separate;
 pub mod stages;
 pub mod stft;
+#[cfg(test)]
+mod test_http;
+pub mod update;
 pub mod uvr;
 pub mod vr;

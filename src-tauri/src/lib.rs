@@ -209,6 +209,18 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
+        .setup(|_| {
+            // Files the last update set aside. Right after an update the old process may still be
+            // exiting and hold its executable: try again a little later.
+            if let Ok(dir) = sabitori_core::update::app_dir() {
+                std::thread::spawn(move || {
+                    sabitori_core::update::cleanup(&dir);
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    sabitori_core::update::cleanup(&dir);
+                });
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             system_info,
             scan_models,
@@ -232,6 +244,8 @@ pub fn run() {
             download::cancel_download,
             download::install_model,
             download::delete_exports,
+            download::update_check,
+            download::start_update,
             settings::load_settings,
             settings::save_settings,
             waveform,

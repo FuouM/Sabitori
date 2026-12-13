@@ -347,9 +347,10 @@ impl Hub {
             }
             // In place, a file appears under its name only once complete and checked.
             let fetch_to = if in_place { partial_file(&path) } else { path.clone() };
-            self.fetch_file(
-                export,
-                file,
+            self.fetch_url(
+                &self.file_url(export, file),
+                file.size,
+                &file.sha256,
                 &fetch_to,
                 &mut |n| {
                     done += n;
@@ -371,24 +372,33 @@ impl Hub {
         fs::rename(&partial, &target).with_context(|| format!("renaming {} to {}", partial.display(), target.display()))
     }
 
-    /// Brings `path` to `file`'s size and sha256, resuming what is there. `advance` gets every byte
-    /// counted towards the file (kept ones included).
-    fn fetch_file(
+    /// The body of `url` (a small file: at most 16 MiB).
+    pub(crate) fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let resp = self.agent.get(url).call().with_context(|| format!("fetching {url}"))?;
+        let mut body = Vec::new();
+        resp.into_body().into_reader().take(16 << 20).read_to_end(&mut body).with_context(|| format!("reading {url}"))?;
+        Ok(body)
+    }
+
+    /// Brings `path` to `size` bytes with `sha256` from `url`, resuming what is there. `advance`
+    /// gets every byte counted towards the file (kept ones included).
+    pub(crate) fn fetch_url(
         &self,
-        export: &HubExport,
-        file: &HubFile,
+        url: &str,
+        size: u64,
+        sha256: &str,
         path: &Path,
         advance: &mut dyn FnMut(u64),
         cancel: &dyn Fn() -> bool,
     ) -> Result<()> {
         let mut have = fs::metadata(path).map_or(0, |m| m.len());
         let mut hasher = Sha256::new();
-        if have > file.size {
+        if have > size {
             have = 0;
         } else if have > 0 {
             hash_file(path, &mut hasher)?;
-            if have == file.size {
-                if hex(&hasher.finalize_reset()) == file.sha256 {
+            if have == size {
+                if hex(&hasher.finalize_reset()) == sha256 {
                     advance(have);
                     return Ok(());
                 }
@@ -399,8 +409,7 @@ impl Hub {
         if cancel() {
             return Err(Cancelled.into());
         }
-        let url = self.file_url(export, file);
-        let mut req = self.agent.get(&url);
+        let mut req = self.agent.get(url);
         if have > 0 {
             req = req.header("Range", format!("bytes={have}-"));
         }
@@ -430,10 +439,10 @@ impl Hub {
                 break;
             }
             written += n as u64;
-            if written > file.size {
+            if written > size {
                 drop(out);
                 let _ = fs::remove_file(path);
-                bail!("{url} sent more than the index's {} bytes", file.size);
+                bail!("{url} sent more than the expected {size} bytes");
             }
             hasher.update(&buf[..n]);
             out.write_all(&buf[..n]).with_context(|| format!("writing {}", path.display()))?;
@@ -441,12 +450,12 @@ impl Hub {
         }
         out.sync_all().with_context(|| format!("writing {}", path.display()))?;
         drop(out);
-        ensure!(written == file.size, "{url} ended after {written} of {} bytes", file.size);
+        ensure!(written == size, "{url} ended after {written} of {size} bytes");
         let sha = hex(&hasher.finalize());
-        if sha != file.sha256 {
+        if sha != sha256 {
             // The bytes are wrong; a resume must not build on them.
             let _ = fs::remove_file(path);
-            bail!("sha256 mismatch: got {sha}, the index says {}", file.sha256);
+            bail!("sha256 mismatch: got {sha}, expected {sha256}");
         }
         Ok(())
     }
@@ -552,7 +561,7 @@ pub fn installed(export: &HubExport, models_dir: &Path) -> bool {
 }
 
 /// Feeds the whole file to `hasher`, streamed.
-fn hash_file(path: &Path, hasher: &mut Sha256) -> Result<()> {
+pub(crate) fn hash_file(path: &Path, hasher: &mut Sha256) -> Result<()> {
     let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut buf = vec![0; CHUNK];
     loop {
@@ -564,7 +573,7 @@ fn hash_file(path: &Path, hasher: &mut Sha256) -> Result<()> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
         let _ = write!(s, "{b:02x}");
@@ -588,137 +597,8 @@ fn encode_segment(seg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::{BufRead, BufReader},
-        net::{TcpListener, TcpStream},
-        path::PathBuf,
-        sync::{Arc, Mutex},
-    };
-
     use super::*;
-
-    /// A temp folder removed on drop.
-    struct Temp(PathBuf);
-
-    impl Temp {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("sabitori-hub-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// Serves `root` over HTTP/1.1 on 127.0.0.1: `GET /redirect/<p>` answers 302 to `/<p>` (as HF
-    /// resolve URLs redirect to a CDN), `GET /<p>` the file, honouring `Range: bytes=N-` with 206.
-    /// Records every request's path and Range header.
-    struct Server {
-        base: String,
-        requests: Arc<Log>,
-    }
-
-    /// Request path and Range header per request.
-    type Log = Mutex<Vec<(String, Option<String>)>>;
-
-    impl Server {
-        fn start(root: PathBuf) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let base = format!("http://{}/redirect", listener.local_addr().unwrap());
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let log = requests.clone();
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let (root, log) = (root.clone(), log.clone());
-                    std::thread::spawn(move || {
-                        let _ = serve(stream, &root, &log);
-                    });
-                }
-            });
-            Self { base, requests }
-        }
-
-        fn ranges(&self) -> Vec<(String, Option<String>)> {
-            self.requests.lock().unwrap().iter().filter(|(p, _)| !p.starts_with("/redirect")).cloned().collect()
-        }
-    }
-
-    fn serve(stream: TcpStream, root: &Path, log: &Log) -> io::Result<()> {
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let mut out = stream;
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
-                return Ok(());
-            }
-            let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
-            let mut range = None;
-            loop {
-                let mut h = String::new();
-                reader.read_line(&mut h)?;
-                let h = h.trim_end();
-                if h.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = h.split_once(':')
-                    && k.eq_ignore_ascii_case("range")
-                {
-                    range = Some(v.trim().to_owned());
-                }
-            }
-            log.lock().unwrap().push((path.clone(), range.clone()));
-            if let Some(rest) = path.strip_prefix("/redirect") {
-                write!(out, "HTTP/1.1 302 Found\r\nLocation: {rest}\r\nContent-Length: 0\r\n\r\n")?;
-                continue;
-            }
-            let file = root.join(decode(path.trim_start_matches('/')));
-            let Ok(data) = fs::read(&file) else {
-                write!(out, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")?;
-                continue;
-            };
-            let start = range.as_deref().and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse::<usize>().ok());
-            match start {
-                Some(s) if s < data.len() => {
-                    write!(
-                        out,
-                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{}/{}\r\n\r\n",
-                        data.len() - s,
-                        data.len() - 1,
-                        data.len()
-                    )?;
-                    out.write_all(&data[s..])?;
-                }
-                _ => {
-                    write!(out, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len())?;
-                    out.write_all(&data)?;
-                }
-            }
-            out.flush()?;
-        }
-    }
-
-    fn decode(path: &str) -> String {
-        let (b, mut out, mut i) = (path.as_bytes(), Vec::new(), 0);
-        while i < b.len() {
-            if b[i] == b'%' {
-                out.push(u8::from_str_radix(&path[i + 1..i + 3], 16).unwrap());
-                i += 3;
-            } else {
-                out.push(b[i]);
-                i += 1;
-            }
-        }
-        String::from_utf8(out).unwrap()
-    }
-
-    fn sha(data: &[u8]) -> String {
-        hex(&Sha256::digest(data))
-    }
+    use crate::test_http::{Server, Temp, sha};
 
     /// A hub folder with one export (`manifest.json` + a 1 MB graph in a subfolder) and its index entry.
     fn hub_export(root: &Path) -> (HubExport, Vec<u8>) {
