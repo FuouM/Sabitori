@@ -1,7 +1,8 @@
 # Builds the portable Windows release: release\Sabitori\ and release\Sabitori-<version>-windows-x64.zip.
 # The folder holds the app (UI embedded) and the CLI built with the `dist` profile, the ONNX Runtime DLLs
 # (..\yojin\download_ort.ps1 -Dest .), the Vulkan loader for `--vulkan`, the VC++ runtime DLLs those DLLs
-# import (app-local, from the installed Visual Studio's redistributable) and an empty models\ folder.
+# import (app-local, from the installed Visual Studio's redistributable), LICENSE, THIRD-PARTY-NOTICES.txt
+# (notices.ps1), the runtime libraries' own license files in licenses\ and an empty models\ folder.
 # Copy it anywhere: settings.json and models\ live next to the exe. Model conversion needs a source checkout
 # (tools\.venv); the portable app says so in Models > Import models.
 param(
@@ -20,6 +21,7 @@ try {
     foreach ($dll in $runtime) {
         if (-not (Test-Path $dll)) { throw "$dll missing: run ..\yojin\download_ort.ps1 -Dest ." }
     }
+    if (-not (Test-Path "runtime-licenses")) { throw "runtime-licenses missing: run ..\yojin\download_ort.ps1 -Dest ." }
     # The VC++ runtime DLLs onnxruntime.dll and the WebGPU EP import (sabitori*.exe need vcruntime140 only).
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found: install Visual Studio (Desktop C++), it carries the VC++ redistributable" }
@@ -41,7 +43,9 @@ try {
     Copy-Item "target\dist\sabitori.exe", "target\dist\sabitori-cli.exe" $Out
     Copy-Item $runtime $Out
     foreach ($dll in $crt) { Copy-Item (Join-Path $crtDir.FullName $dll) $Out }
-    Copy-Item "LICENSE*" $Out -ErrorAction SilentlyContinue
+    Copy-Item "LICENSE" $Out
+    Copy-Item "runtime-licenses" "$Out\licenses" -Recurse
+    & "$PSScriptRoot\notices.ps1" -Out "$Out\THIRD-PARTY-NOTICES.txt"
 
     $version = (Get-Content "src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json).version
     $zip = Join-Path (Split-Path $Out -Parent) "Sabitori-$version-windows-x64.zip"

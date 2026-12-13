@@ -23,6 +23,7 @@
 /onnxruntime_providers_webgpu.dll
 /dxcompiler.dll
 /vulkan-1.dll
+/runtime-licenses
 
 # Python tooling
 __pycache__/
