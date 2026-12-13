@@ -33,6 +33,8 @@ sha2 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # Update signatures (Ed25519): the crypto library rustls already links.
 aws-lc-rs = "1"
+# Updates take the files other than the executables from the release zip (read only; deflate).
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Builds the vendored libsamplerate (crates/sabitori-core/vendor).
 cc = "1"
 

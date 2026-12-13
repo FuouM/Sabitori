@@ -1,13 +1,16 @@
-//! App updates from the GitHub releases: a release carries the portable zip plus every file of
-//! the portable folder as its own asset and `update.json`, the list of those files (path, asset
-//! name, size, sha256), signed with the release key (`update.json.sig`, Ed25519 over the file's
-//! bytes; [`PUBLIC_KEY`] is built in). The portable folder holds the `update.json` it shipped with.
+//! App updates from the GitHub releases: a release carries the portable zip, the two executables
+//! as their own assets and `update.json`, the list of the folder's files (path, size, sha256, the
+//! asset of an executable) plus the zip's name, size and sha256, signed with the release key
+//! (`update.json.sig`, Ed25519 over the file's bytes; [`PUBLIC_KEY`] is built in). The portable
+//! folder holds the `update.json` it shipped with (without the zip, which contains it).
 //!
 //! An update compares the latest release's list with the folder and downloads only the files
-//! whose hash differs (usually the two executables; the runtime libraries only when their pinned
-//! versions change) into `update.partial/`, resuming and checking each file as model downloads
-//! do. Applying renames each replaced file to `<file>.sabitori-old` (Windows allows renaming a
-//! running executable or a loaded library), moves the new one in, removes files the release no
+//! whose hash differs into `update.partial/`, resuming and checking each as model downloads do:
+//! when only executables changed, each from its own asset; when any other file changed (runtime
+//! libraries when their pinned versions change, license texts), every changed file from the zip,
+//! downloaded once. Every file is then checked against the signed list. Applying renames each
+//! replaced file to `<file>.sabitori-old` (Windows allows renaming a running executable or a
+//! loaded library), moves the new one in, removes files the release no
 //! longer has the same way and writes the new list; a failure moves everything back. The next
 //! start deletes the `.sabitori-old` files ([`cleanup`]). `settings.json`, the models folder and
 //! the app's WebView2 profile (`webview/`) are never part of a release.
@@ -17,7 +20,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use aws_lc_rs::{
     rand::{SecureRandom, SystemRandom},
     signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey},
@@ -53,8 +56,21 @@ const NOT_RELEASED: [&str; 6] = [MANIFEST, SIGNATURE, STAGING, "settings.json", 
 pub struct Manifest {
     pub format: u32,
     pub version: String,
+    /// The release's portable zip; absent in the copy inside the zip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<Archive>,
     /// Sorted by path.
     pub files: Vec<ReleaseFile>,
+}
+
+/// The release's portable zip: one top folder holding the app folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Archive {
+    pub asset: String,
+    pub size: u64,
+    /// Lowercase hex.
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,8 +78,9 @@ pub struct Manifest {
 pub struct ReleaseFile {
     /// Relative to the app folder, `/`-separated.
     pub path: String,
-    /// The release asset holding it (`path` with `/` as `.`).
-    pub asset: String,
+    /// The release asset holding it alone (the executables); other files come from the zip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
     pub size: u64,
     /// Lowercase hex.
     pub sha256: String,
@@ -82,7 +99,9 @@ pub struct Plan {
     pub files: Vec<ReleaseFile>,
     /// Files of this version the release no longer has.
     pub removed: Vec<String>,
-    /// Bytes of `files`.
+    /// The zip, when a file in `files` has no asset of its own: then every file comes from it.
+    pub archive: Option<Archive>,
+    /// Bytes to download: the zip, else the files.
     pub bytes: u64,
     #[serde(skip)]
     manifest: Vec<u8>,
@@ -111,12 +130,7 @@ pub fn build_manifest(dir: &Path, version: &str) -> Result<Manifest> {
     let mut files = Vec::new();
     collect(dir, "", &mut files)?;
     files.sort_by(|a: &ReleaseFile, b| a.path.cmp(&b.path));
-    let mut assets: Vec<&str> = files.iter().map(|f| f.asset.as_str()).collect();
-    assets.sort_unstable();
-    if let Some(w) = assets.windows(2).find(|w| w[0] == w[1]) {
-        bail!("two files map to the release asset {}", w[0]);
-    }
-    Ok(Manifest { format: FORMAT, version: version.to_owned(), files })
+    Ok(Manifest { format: FORMAT, version: version.to_owned(), archive: None, files })
 }
 
 fn collect(dir: &Path, prefix: &str, files: &mut Vec<ReleaseFile>) -> Result<()> {
@@ -134,25 +148,37 @@ fn collect(dir: &Path, prefix: &str, files: &mut Vec<ReleaseFile>) -> Result<()>
             collect(&entry.path(), &format!("{path}/"), files)?;
             continue;
         }
-        let mut hasher = Sha256::new();
-        hub::hash_file(&entry.path(), &mut hasher)?;
         files.push(ReleaseFile {
-            asset: path.replace('/', "."),
+            // The executables change with every release: their own assets spare the zip.
+            asset: (prefix.is_empty() && name.ends_with(".exe")).then(|| name.clone()),
             size: entry.metadata()?.len(),
-            sha256: hub::hex(&hasher.finalize()),
+            sha256: sha256_file(&entry.path())?,
             path,
         });
     }
     Ok(())
 }
 
-/// Writes `update.json` for the app folder `dir` (see [`build_manifest`]) and, given the signing
-/// key, `update.json.sig`.
-pub fn write_release(dir: &Path, version: &str, key: Option<&str>) -> Result<Manifest> {
-    let manifest = build_manifest(dir, version)?;
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hub::hash_file(path, &mut hasher)?;
+    Ok(hub::hex(&hasher.finalize()))
+}
+
+/// Writes `update.json` for the app folder `dir` (see [`build_manifest`]), with the release zip
+/// `archive` when given, and, given the signing key, `update.json.sig`, both into `out`.
+pub fn write_release(dir: &Path, version: &str, archive: Option<&Path>, out: &Path, key: Option<&str>) -> Result<Manifest> {
+    let mut manifest = build_manifest(dir, version)?;
+    if let Some(zip) = archive {
+        manifest.archive = Some(Archive {
+            asset: zip.file_name().context("the archive has no file name")?.to_string_lossy().into_owned(),
+            size: fs::metadata(zip).with_context(|| format!("reading {}", zip.display()))?.len(),
+            sha256: sha256_file(zip)?,
+        });
+    }
     let bytes = serde_json::to_vec_pretty(&manifest)?;
-    fs::write(dir.join(MANIFEST), &bytes).with_context(|| format!("writing {}", dir.join(MANIFEST).display()))?;
-    let sig = dir.join(SIGNATURE);
+    fs::write(out.join(MANIFEST), &bytes).with_context(|| format!("writing {}", out.join(MANIFEST).display()))?;
+    let sig = out.join(SIGNATURE);
     match key {
         Some(key) => fs::write(&sig, sign(&bytes, key)?).with_context(|| format!("writing {}", sig.display()))?,
         None if sig.exists() => fs::remove_file(&sig).with_context(|| format!("removing the stale {}", sig.display()))?,
@@ -251,45 +277,91 @@ impl Updater {
             "the latest release's update.json has format {}; this Sabitori reads format {FORMAT}",
             latest.format
         );
+        let plain = |asset: &str| -> Result<()> {
+            ensure!(!asset.contains(['/', '\\']), "release asset {asset:?} is not a plain name");
+            Ok(())
+        };
         for f in &latest.files {
             check_path(&f.path)?;
-            ensure!(!f.asset.contains(['/', '\\']), "release asset {:?} is not a plain name", f.asset);
+            f.asset.as_deref().map_or(Ok(()), plain)?;
         }
         let files: Vec<ReleaseFile> = latest.files.iter().filter(|f| !same(&app_dir.join(&f.path), f.size, &f.sha256)).cloned().collect();
+        let archive = if files.iter().any(|f| f.asset.is_none()) {
+            let archive = latest.archive.context("the latest release lists no zip to take its files from")?;
+            plain(&archive.asset)?;
+            Some(archive)
+        } else {
+            None
+        };
         let removed = local.files.iter().filter(|o| !latest.files.iter().any(|f| f.path == o.path)).map(|o| o.path.clone()).collect();
         let current = env!("CARGO_PKG_VERSION").to_owned();
         Ok(Plan {
             newer: newer(&latest.version, &current),
             current,
-            bytes: files.iter().map(|f| f.size).sum(),
+            bytes: archive.as_ref().map_or_else(|| files.iter().map(|f| f.size).sum(), |a| a.size),
             latest: latest.version,
             files,
             removed,
+            archive,
             manifest,
             signature,
         })
     }
 
-    /// Downloads the plan's files into `<app_dir>/update.partial/`, resuming earlier downloads.
+    /// Downloads the plan's files into `<app_dir>/update.partial/`, resuming earlier downloads:
+    /// from the release zip when the plan needs it, else each from its own asset.
     pub fn download(&self, plan: &Plan, app_dir: &Path, mut progress: impl FnMut(Progress), cancel: &dyn Fn() -> bool) -> Result<()> {
         let staging = app_dir.join(STAGING);
         let total = plan.bytes;
         let mut done = 0;
         progress(Progress { done, total });
-        for f in &plan.files {
-            let path = staging.join(&f.path);
+        let mut fetch = |asset: &str, size, sha256: &str, path: &Path| {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
             }
-            let url = format!("{}/download/v{}/{}", self.hub.base(), plan.latest, f.asset);
+            let url = format!("{}/download/v{}/{asset}", self.hub.base(), plan.latest);
             let mut advance = |n| {
                 done += n;
                 progress(Progress { done, total });
             };
-            self.hub.fetch_url(&url, f.size, &f.sha256, &path, &mut advance, cancel).with_context(|| f.path.clone())?;
+            self.hub.fetch_url(&url, size, sha256, path, &mut advance, cancel).with_context(|| asset.to_owned())
+        };
+        if let Some(archive) = &plan.archive {
+            let zip = staging.join(&archive.asset);
+            fetch(&archive.asset, archive.size, &archive.sha256, &zip)?;
+            let paths: Vec<&str> = plan.files.iter().map(|f| f.path.as_str()).collect();
+            extract(&zip, &paths, &staging)?;
+            return fs::remove_file(&zip).with_context(|| format!("deleting {}", zip.display()));
+        }
+        for f in &plan.files {
+            let asset = f.asset.as_deref().context("the plan has no zip for a file without its own asset")?;
+            fetch(asset, f.size, &f.sha256, &staging.join(&f.path))?;
         }
         Ok(())
     }
+}
+
+/// Extracts the app-folder files `paths` from the release zip `zip` (one top folder holding the
+/// app folder) into `staging`. [`apply`] checks each against the signed list.
+fn extract(zip: &Path, paths: &[&str], staging: &Path) -> Result<()> {
+    let file = fs::File::open(zip).with_context(|| format!("opening {}", zip.display()))?;
+    let mut archive = zip::ZipArchive::new(file).with_context(|| format!("reading {}", zip.display()))?;
+    let mut left: Vec<&str> = paths.to_vec();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).with_context(|| format!("reading {}", zip.display()))?;
+        let name = entry.name().with_context(|| format!("reading {}", zip.display()))?.replace('\\', "/");
+        let Some(pos) = name.split_once('/').and_then(|(_, path)| left.iter().position(|p| *p == path)) else {
+            continue;
+        };
+        let out = staging.join(left.swap_remove(pos));
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let mut w = fs::File::create(&out).with_context(|| format!("creating {}", out.display()))?;
+        std::io::copy(&mut entry, &mut w).with_context(|| format!("extracting {name}"))?;
+    }
+    ensure!(left.is_empty(), "the release zip lacks {}", left.join(", "));
+    Ok(())
 }
 
 /// `<path>.sabitori-old`.
@@ -426,21 +498,30 @@ mod tests {
         write(&app.0, "licenses/gone/LICENSE", b"gone");
         write(&app.0, "settings.json", b"{\"user\": true}");
         write(&app.0, "models/x-mdx/manifest.json", b"{}");
-        write_release(&app.0, "0.0.1", None).unwrap();
+        write_release(&app.0, "0.0.1", None, &app.0, None).unwrap();
         assert!(build_manifest(&app.0, "0.0.1").unwrap().files.iter().all(|f| !f.path.starts_with("models") && f.path != "settings.json"));
 
         write(&rel.0, "sabitori.exe", b"new app");
         write(&rel.0, "onnxruntime.dll", b"runtime");
         write(&rel.0, "licenses/new/LICENSE", b"new");
-        let release = write_release(&rel.0, "99.0.0", Some(&key)).unwrap();
         let (latest, assets) = (web.0.join("latest/download"), web.0.join("download/v99.0.0"));
         fs::create_dir_all(&latest).unwrap();
         fs::create_dir_all(&assets).unwrap();
-        fs::copy(rel.0.join(MANIFEST), latest.join(MANIFEST)).unwrap();
-        fs::copy(rel.0.join(SIGNATURE), latest.join(SIGNATURE)).unwrap();
-        for f in &release.files {
-            fs::copy(rel.0.join(&f.path), assets.join(&f.asset)).unwrap();
+        // The portable zip, as package.ps1 makes it: one top folder, deflated.
+        let zip_path = assets.join("Sabitori-99.0.0.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        for (path, data) in [("sabitori.exe", &b"new app"[..]), ("onnxruntime.dll", b"runtime"), ("licenses/new/LICENSE", b"new")] {
+            zip.start_file(format!("Sabitori/{path}"), zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut zip, data).unwrap();
         }
+        zip.finish().unwrap();
+        let release = write_release(&rel.0, "99.0.0", Some(&zip_path), &latest, Some(&key)).unwrap();
+        for f in &release.files {
+            if let Some(asset) = &f.asset {
+                fs::copy(rel.0.join(&f.path), assets.join(asset)).unwrap();
+            }
+        }
+        assert_eq!(release.files.iter().filter_map(|f| f.asset.as_deref()).collect::<Vec<_>>(), ["sabitori.exe"]);
 
         let server = Server::start(web.0.clone());
         let updater = Updater::new(server.base.clone(), &public);
@@ -448,8 +529,11 @@ mod tests {
         assert!(plan.newer);
         assert_eq!(plan.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["licenses/new/LICENSE", "sabitori.exe"]);
         assert_eq!(plan.removed, ["licenses/gone/LICENSE"]);
+        assert_eq!(plan.archive.as_ref().map(|a| a.asset.as_str()), Some("Sabitori-99.0.0.zip"));
         updater.download(&plan, &app.0, |_| {}, &|| false).unwrap();
-        assert!(!server.ranges().iter().any(|(p, _)| p.ends_with("onnxruntime.dll")));
+        // A file without its own asset changed: everything comes from the zip, nothing else is fetched.
+        let fetched: Vec<String> = server.ranges().into_iter().map(|(p, _)| p).filter(|p| p.contains("/download/v")).collect();
+        assert_eq!(fetched, ["/download/v99.0.0/Sabitori-99.0.0.zip"]);
         apply(&plan, &app.0).unwrap();
 
         assert_eq!(fs::read(app.0.join("sabitori.exe")).unwrap(), b"new app");
@@ -473,7 +557,7 @@ mod tests {
         let (_, public) = keygen().unwrap();
         let (app, web) = (Temp::new("upd-key-app"), Temp::new("upd-key-web"));
         write(&app.0, "sabitori.exe", b"app");
-        write_release(&app.0, "0.0.1", None).unwrap();
+        write_release(&app.0, "0.0.1", None, &app.0, None).unwrap();
         let latest = web.0.join("latest/download");
         fs::create_dir_all(&latest).unwrap();
         write(&app.0, "x", b"x");

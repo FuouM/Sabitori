@@ -96,6 +96,12 @@ enum Command {
         dir: PathBuf,
         #[arg(long)]
         version: String,
+        /// The release's portable zip of DIR: the release copy of update.json names it.
+        #[arg(long, requires = "out")]
+        archive: Option<PathBuf>,
+        /// Folder to write update.json(.sig) to (default: DIR).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Make a new release signing key: the private seed goes to FILE, the public key to stdout.
     #[command(hide = true)]
@@ -213,11 +219,12 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Download(a) => download_cmd::download(cli.json, a),
         Command::ExportFiles { dir } => download_cmd::export_files(cli.json, &dir),
         Command::Update { check } => update_cmd(cli.json, check),
-        Command::UpdateManifest { dir, version } => {
+        Command::UpdateManifest { dir, version, archive, out } => {
             let key = std::env::var(update::KEY_ENV).ok().filter(|k| !k.trim().is_empty());
-            let m = update::write_release(&dir, &version, key.as_deref())?;
+            let out = out.unwrap_or_else(|| dir.clone());
+            let m = update::write_release(&dir, &version, archive.as_deref(), &out, key.as_deref())?;
             let signed = if key.is_some() { "signed" } else { "unsigned: no SABITORI_UPDATE_KEY" };
-            eprintln!("{}: {} files, version {version}, {signed}", dir.join(update::MANIFEST).display(), m.files.len());
+            eprintln!("{}: {} files, version {version}, {signed}", out.join(update::MANIFEST).display(), m.files.len());
             Ok(true)
         }
         Command::UpdateKeygen { out } => {

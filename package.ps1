@@ -56,6 +56,9 @@ try {
     if (Test-Path $zip) { Remove-Item -Force $zip }
     tar.exe -a -c -f $zip -C (Split-Path $Out -Parent) (Split-Path $Out -Leaf)
     if ($LASTEXITCODE -ne 0) { throw "zip failed" }
+    # The release's own update.json (next to the zip) also names the zip, which updates take files from.
+    & "target\dist\sabitori-cli.exe" update-manifest $Out --version $version --archive $zip --out (Split-Path $zip -Parent)
+    if ($LASTEXITCODE -ne 0) { throw "release update.json failed" }
 
     $size = "{0:N0} MB" -f ((Get-Item $zip).Length / 1MB)
     Write-Host "Portable build: $Out" -ForegroundColor Green
