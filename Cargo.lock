@@ -5678,8 +5678,8 @@ dependencies = [
 
 [[package]]
 name = "yojin"
-version = "0.1.0"
-source = "git+https://github.com/FuouM/yojin?tag=v0.1.0#1cfb49ec26d116772e8408cca77e809dcda04b74"
+version = "0.1.1"
+source = "git+https://github.com/FuouM/yojin?tag=v0.1.1#f6e5204bc0988917ba26c0109b8cc66dff4fd404"
 dependencies = [
  "anyhow",
  "ort",
@@ -5690,8 +5690,8 @@ dependencies = [
 
 [[package]]
 name = "yojin-build"
-version = "0.1.0"
-source = "git+https://github.com/FuouM/yojin?tag=v0.1.0#1cfb49ec26d116772e8408cca77e809dcda04b74"
+version = "0.1.1"
+source = "git+https://github.com/FuouM/yojin?tag=v0.1.1#f6e5204bc0988917ba26c0109b8cc66dff4fd404"
 
 [[package]]
 name = "yoke"
