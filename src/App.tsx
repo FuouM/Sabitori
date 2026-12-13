@@ -15,6 +15,7 @@ import {
   settledError,
   settledValue,
   type Settled,
+  vramCeiling,
   vramHeadroom,
   type Backend,
   fileName,
@@ -41,7 +42,7 @@ import { createSettingsSaver, type LoadedSettings } from "./settingsFile";
 import { VramMeter } from "./VramMeter";
 import { createPlayer, formatTime, Lanes } from "./Player";
 import { Row } from "./Row";
-import { GroupedSelect, type GroupedOption, type OptionGroup } from "./GroupedSelect";
+import { ModelPicker, type GroupedOption, type OptionGroup, type PickerSection } from "./ModelPicker";
 import { Splitter } from "./Splitter";
 
 const FORMATS: { id: string; label: string; format: OutputFormat }[] = [
@@ -209,11 +210,10 @@ export function App(props: { saved: LoadedSettings }) {
   /** Pane sizes while a splitter drags; saved to the settings when it lets go. */
   const [queueWidth, setQueueWidth] = createSignal(settings.queueWidth);
   const [playerHeight, setPlayerHeight] = createSignal(settings.playerHeight);
-  /** The most a job may use: OS budget (else dedicated VRAM) minus the headroom. */
-  const maxVram = () => {
-    const budget = vram()?.budget ?? adapterInfo()?.dedicated ?? 0;
-    return Math.max(0, budget - vramHeadroom(budget));
-  };
+  /** The OS budget, else the adapter's dedicated VRAM. */
+  const vramBudget = () => vram()?.budget ?? adapterInfo()?.dedicated ?? 0;
+  /** The default most a job may use: the budget minus the headroom. */
+  const maxVram = () => Math.max(0, vramBudget() - vramHeadroom(vramBudget()));
 
   const save = createSettingsSaver(setError);
   const update = (patch: Partial<Settings>) => {
@@ -231,8 +231,8 @@ export function App(props: { saved: LoadedSettings }) {
   };
   /** A manual edit of a knob: the current values with the change, as Custom. */
   const updateResource = (patch: Partial<Resources>) => update({ ...resources(), ...patch, resourcePreset: "custom" });
-  /** The VRAM a job may use now: the cap, never above the OS budget minus the headroom. */
-  const jobLimit = () => vram()?.limit ?? (resources().vramCapGb > 0 ? Math.min(resources().vramCapGb * GIB, maxVram()) : maxVram());
+  /** The VRAM a job may use now: the cap, never above the OS budget minus 1 GB; else the default. */
+  const jobLimit = () => vram()?.limit ?? (resources().vramCapGb > 0 ? Math.min(resources().vramCapGb * GIB, vramCeiling(vramBudget())) : maxVram());
   /** The memory-guard stop of the last job, or of the newest item it stopped. */
   const trip = createMemo(() => {
     const stopped = queue.snap.items.filter((it) => it.state.kind === "failed" && it.state.memory);
@@ -305,8 +305,12 @@ export function App(props: { saved: LoadedSettings }) {
   );
   const vramLimitOptions = createMemo<SelectOption[]>((prev) =>
     keepOptions(prev, [
-      { value: "0", label: `Max (${formatGb(maxVram())})` },
-      ...Array.from({ length: Math.max(0, Math.floor(maxVram() / GIB) - 1) }, (_, i) => ({ value: String(i + 1), label: `${i + 1} GB` })),
+      { value: "0", label: `Default (${formatGb(maxVram())})` },
+      // Half-GB steps up to the ceiling; past the default the job leaves less than the headroom free.
+      ...Array.from({ length: Math.max(0, Math.floor((vramCeiling(vramBudget()) / GIB) * 2) - 1) }, (_, i) => {
+        const gb = (i + 2) / 2;
+        return { value: String(gb), label: gb * GIB > maxVram() ? `${gb} GB · ${formatGb(vramBudget() - gb * GIB)} left free` : `${gb} GB` };
+      }),
     ]),
   );
   /** The hub's default export of each model with no export in the models folder; picking one installs it. */
@@ -323,25 +327,36 @@ export function App(props: { saved: LoadedSettings }) {
     for (const m of hub()?.models ?? []) for (const e of m.exports) if (e.dir === dir) return e;
     return undefined;
   };
-  /** The model list by family (the catalog is sorted by family, then name): the models folder's models, then the hub's
-   * models not downloaded yet; each entry names what it writes. */
-  const modelGroups = createMemo<OptionGroup[]>(() => {
-    const byFamily = new Map<string, GroupedOption[]>(Object.values(FAMILY_LABELS).map((l) => [l, []]));
+  /** Per family (the catalog is sorted by family, then name): the models folder's models and the hub's models not
+   * downloaded yet; each entry names what it writes. */
+  const familyModels = createMemo(() => {
+    const byFamily = new Map<string, { ready: GroupedOption[]; hub: GroupedOption[] }>(Object.values(FAMILY_LABELS).map((l) => [l, { ready: [], hub: [] }]));
     for (const m of readyModels()) {
       const stems = m.family === "apollo" ? "restores audio" : stemSummary(m.outputs);
-      byFamily.get(FAMILY_LABELS[m.family])!.push({ value: m.runPath!, label: `${m.name} · ${stems}`, title: `${m.file}\nWrites: ${stems}` });
+      byFamily.get(FAMILY_LABELS[m.family])!.ready.push({ value: m.runPath!, label: `${m.name} · ${stems}`, title: `${m.file}\nWrites: ${stems}` });
     }
     for (const { model: m, export: e } of hubOnly()) {
       const stems = m.family === "apollo" ? "restores audio" : stemSummary(m.stems);
       const size = formatBytes(e.sizes[settings.backend]);
-      byFamily.get(FAMILY_LABELS[m.family])!.push({
+      byFamily.get(FAMILY_LABELS[m.family])!.hub.push({
         value: `${HUB_PREFIX}${e.dir}`,
-        label: `${m.name} · ${stems} · download ${size}`,
+        label: `${m.name} · ${stems} · ${size}`,
         title: `${m.source.file} by ${m.author} (license: ${m.license})\nWrites: ${stems}\nNot downloaded: picking it fetches its manifest; its first job downloads up to ${size} for ${settings.backend}.`,
       });
     }
-    return [...byFamily].filter(([, options]) => options.length > 0).map(([label, options]) => ({ label, options }));
+    return [...byFamily].filter(([, f]) => f.ready.length + f.hub.length > 0).map(([label, f]) => ({ label, ...f }));
   });
+  /** Every family's models, downloaded first (the tiered picker's families). */
+  const modelGroups = createMemo<OptionGroup[]>(() => familyModels().map((f) => ({ label: f.label, options: [...f.ready, ...f.hub] })));
+  /** The model picker's sections: downloaded and not downloaded, each by family; `family` keeps one family, unlabelled. */
+  function modelSections(family?: string): PickerSection[] {
+    const fams = family === undefined ? familyModels() : familyModels().filter((f) => f.label === family);
+    const label = (l: string) => (family === undefined ? l : "");
+    return [
+      { label: "Downloaded", groups: fams.map((f) => ({ label: label(f.label), options: f.ready })).filter((g) => g.options.length > 0) },
+      { label: "Not downloaded", groups: fams.map((f) => ({ label: label(f.label), options: f.hub })).filter((g) => g.options.length > 0) },
+    ];
+  }
   /** Tiered picker: the selected model's family group (its models), and the families to pick from. */
   const familyGroup = () => modelGroups().find((g) => g.label === (selected() ? FAMILY_LABELS[selected()!.family] : undefined)) ?? modelGroups()[0];
   const resourceSummary = () => {
@@ -690,12 +705,13 @@ export function App(props: { saved: LoadedSettings }) {
             <Show
               when={settings.modelPicker === "tiered"}
               fallback={
-                <GroupedSelect
+                <ModelPicker
                   class="st-model"
                   aria-label="Model"
                   title={modelTitle()}
                   value={selected()?.runPath ?? ""}
-                  groups={modelGroups()}
+                  sections={modelSections()}
+                  placeholder="Pick a model"
                   disabled={busy() || installing() !== null}
                   onChange={(model) => void pickModel(model)}
                 />
@@ -714,12 +730,13 @@ export function App(props: { saved: LoadedSettings }) {
                   void pickModel((options.find((o) => !o.value.startsWith(HUB_PREFIX)) ?? options[0])?.value ?? "");
                 }}
               />
-              <Select
+              <ModelPicker
                 class="st-model"
                 aria-label="Model"
                 title={modelTitle()}
                 value={selected()?.runPath ?? ""}
-                options={familyGroup()?.options ?? []}
+                sections={modelSections(familyGroup()?.label)}
+                placeholder="Pick a model"
                 disabled={busy() || installing() !== null}
                 onChange={(model) => void pickModel(model)}
               />
@@ -977,7 +994,10 @@ export function App(props: { saved: LoadedSettings }) {
               </div>
               <Show when={settings.resourcePreset === "custom"}>
                 <Show when={gpu() && info()?.adapters}>
-                  <Row label="VRAM limit" tip="Always leaves a quarter of the OS budget (at least 1 GB) free. A job stops instead of spilling into shared memory, also when other programs take VRAM while it runs.">
+                  <Row
+                    label="VRAM limit"
+                    tip="Default leaves a quarter of the OS budget free; a limit set here may go up to the budget minus 1 GB. Less free VRAM leaves less for other programs and the desktop. A job stops instead of spilling into shared memory, also when other programs take VRAM while it runs."
+                  >
                     <Select
                       aria-label="VRAM limit"
                       value={String(resources().vramCapGb)}

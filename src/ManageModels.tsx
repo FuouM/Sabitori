@@ -5,7 +5,7 @@
  * the graphs its plan runs. Delete removes export folders.
  */
 import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from "solid-js";
-import { Banner, Button, ConfirmDeleteButton, EmptyState, Icon, IconText, ListItem, Loading as Spinner, Modal, ProgressBar, Select } from "soulwindow/solid";
+import { Banner, Button, ConfirmDeleteButton, EmptyState, GroupBox, Icon, IconText, InputField, ListItem, Loading as Spinner, Modal, ProgressBar, Select } from "soulwindow/solid";
 import { errorText, FAMILY_LABELS, fileName, formatBytes, type Backend, type CatalogModel, type Family } from "./api";
 import { downloadApi, type DownloadEvent, type HubExport, type HubIndex, type HubModel } from "./downloadApi";
 
@@ -41,7 +41,7 @@ interface LocalRow {
 type RowState =
   | { kind: "queued" }
   | { kind: "running"; done: number; total: number }
-  | { kind: "done" }
+  | { kind: "done"; bytes: number }
   | { kind: "error"; message: string }
   | { kind: "cancelled" };
 
@@ -61,6 +61,33 @@ function modelRows(m: HubModel): HubRow[] {
 function scopeBytes(e: HubExport, scope: Scope): { size: number; missing: number } {
   return scope === "all" ? { size: e.size, missing: e.missingTotal } : { size: e.sizes[scope], missing: e.missing[scope] };
 }
+
+/** The search's words (lowercase). */
+function words(query: string): string[] {
+  return query.toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+/** Every word appears in one of `fields`. */
+function matches(ws: readonly string[], ...fields: (string | null | undefined)[]): boolean {
+  if (ws.length === 0) return true;
+  const text = fields.filter((f) => f != null).join(" ").toLowerCase();
+  return ws.every((w) => text.includes(w));
+}
+
+/** `m:ss` / `h:mm:ss`. */
+function formatEta(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = String(s % 60).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
+/** Seconds of download history the speed averages over. */
+const SPEED_WINDOW_S = 4;
+
+/** Group key of the exports the hub does not list. */
+const LOCAL_GROUP = "local";
 
 function outcomeBanner(o: Outcome): { tone: "ok" | "warn" | "error"; text: string } {
   const n = `${o.downloaded} model${o.downloaded === 1 ? "" : "s"}`;
@@ -92,6 +119,15 @@ export function ManageModels(props: ManageModelsProps) {
   const [states, setStates] = createSignal<ReadonlyMap<string, RowState>>(new Map());
   const [current, setCurrent] = createSignal<{ index: number; count: number; name: string } | null>(null);
   const [result, setResult] = createSignal<Outcome | null>(null);
+  const [query, setQuery] = createSignal("");
+  /** Collapsed groups (families, or LOCAL_GROUP); a search shows every group with a match open. */
+  const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(new Set());
+  /** Bytes the running download takes in all (its picked exports' missing bytes when it started). */
+  const [plannedBytes, setPlannedBytes] = createSignal(0);
+  /** Bytes per second over the last SPEED_WINDOW_S, or null until there is a reading. */
+  const [speed, setSpeed] = createSignal<number | null>(null);
+  /** (time ms, bytes done) readings of the running download. */
+  let samples: [number, number][] = [];
 
   const groups = createMemo(() => {
     const by = new Map<Family, HubRow[]>();
@@ -99,6 +135,31 @@ export function ManageModels(props: ManageModelsProps) {
     return [...by];
   });
   const hubRows = createMemo(() => groups().flatMap(([, r]) => r));
+  /** The groups and rows the search leaves. */
+  const shownGroups = createMemo(() => {
+    const ws = words(query());
+    return groups()
+      .map(([family, rows]) => {
+        const label = FAMILY_LABELS[family];
+        const shown = rows.filter((r) => matches(ws, r.model.name, r.model.modelType, r.model.author, r.model.license, label, r.chain ? "chain deverb denoise" : undefined));
+        return { family, label, rows, shown };
+      })
+      .filter((g) => g.shown.length > 0);
+  });
+  const isOpen = (key: string) => query().trim() !== "" || !collapsed().has(key);
+  function toggleGroup(key: string) {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+  }
+  /** Bytes the running download has fetched: finished exports plus the current one. */
+  const doneBytes = createMemo(() => {
+    let n = 0;
+    for (const s of states().values()) n += s.kind === "running" ? s.done : s.kind === "done" ? s.bytes : 0;
+    return n;
+  });
   /** Every export folder the hub lists, installed or not (a local export of the same name is the hub's). */
   const hubDirs = createMemo(() => new Set((index()?.models ?? []).flatMap((m) => m.exports.map((e) => e.dir))));
   const localRows = createMemo<LocalRow[]>(() =>
@@ -110,6 +171,10 @@ export function ManageModels(props: ManageModelsProps) {
             .map((c) => ({ dir: fileName(c.dir), name: m.name, family: m.family, modelType: c.modelType, bytes: c.bytes })),
         ),
   );
+  const shownLocal = createMemo(() => {
+    const ws = words(query());
+    return localRows().filter((r) => matches(ws, r.name, r.modelType, r.dir, FAMILY_LABELS[r.family]));
+  });
   const onDisk = createMemo(() => props.catalog.reduce((n, m) => n + m.converted.reduce((k, c) => k + c.bytes, 0), 0));
   const toDownload = createMemo(() => hubRows().filter((r) => picked().has(r.export.dir) && scopeBytes(r.export, scope()).missing > 0));
   const downloadSize = createMemo(() => toDownload().reduce((n, r) => n + scopeBytes(r.export, scope()).missing, 0));
@@ -149,6 +214,15 @@ export function ManageModels(props: ManageModelsProps) {
     setStates((m) => new Map(m).set(dir, s));
   }
 
+  /** Records `bytes` done by now and updates the speed from the last SPEED_WINDOW_S of readings. */
+  function sample(bytes: number) {
+    const now = performance.now();
+    samples.push([now, bytes]);
+    while (samples.length > 2 && now - samples[0]![0] > SPEED_WINDOW_S * 1000) samples.shift();
+    const [t0, b0] = samples[0]!;
+    if (now - t0 >= 500) setSpeed(((bytes - b0) * 1000) / (now - t0));
+  }
+
   function onDownload(e: DownloadEvent) {
     switch (e.type) {
       case "export":
@@ -157,10 +231,14 @@ export function ManageModels(props: ManageModelsProps) {
         break;
       case "progress":
         setState(e.dir, { kind: "running", done: e.done, total: e.total });
+        // The memo lags the write until the flush: count from the event and the finished exports.
+        sample([...states()].reduce((n, [dir, s]) => n + (dir !== e.dir && s.kind === "done" ? s.bytes : 0), e.done));
         break;
-      case "done":
-        setState(e.dir, { kind: "done" });
+      case "done": {
+        const s = states().get(e.dir);
+        setState(e.dir, { kind: "done", bytes: s?.kind === "running" ? s.total : 0 });
         break;
+      }
       case "error":
         setState(e.dir, { kind: "error", message: e.message });
         break;
@@ -170,6 +248,8 @@ export function ManageModels(props: ManageModelsProps) {
       case "end":
         setRunning(false);
         setCurrent(null);
+        setSpeed(null);
+        samples = [];
         setResult(e);
         setPicked(new Set<string>());
         // Exports that never started are no longer queued.
@@ -201,6 +281,9 @@ export function ManageModels(props: ManageModelsProps) {
     setError(null);
     setResult(null);
     setStates(new Map(dirs.map((d) => [d, { kind: "queued" } as RowState])));
+    setPlannedBytes(downloadSize());
+    setSpeed(null);
+    samples = [];
     try {
       const s = scope();
       await downloadApi.startDownload(dirs, s === "all" ? null : s);
@@ -234,7 +317,12 @@ export function ManageModels(props: ManageModelsProps) {
     const s = states().get(r.export.dir);
     switch (s?.kind) {
       case "running":
-        return <ProgressBar thin value={s.total > 0 ? s.done / s.total : undefined} aria-label={`Downloading ${r.model.name}`} />;
+        return (
+          <div class="st-manage-row-progress">
+            <ProgressBar thin value={s.total > 0 ? s.done / s.total : undefined} aria-label={`Downloading ${r.model.name}`} />
+            <span class="ds-muted">{s.total > 0 ? `${formatBytes(s.done)} / ${formatBytes(s.total)} · ${Math.floor((s.done / s.total) * 100)}%` : "Starting"}</span>
+          </div>
+        );
       case "queued":
         return <span class="ds-muted">Queued</span>;
       case "done":
@@ -255,6 +343,34 @@ export function ManageModels(props: ManageModelsProps) {
   }
 
   const scopeLabel = () => SCOPE_OPTIONS.find((o) => o.value === scope())?.label ?? "";
+
+  /** The whole download's line: bytes, speed, time left. */
+  const overall = () => {
+    const total = Math.max(plannedBytes(), doneBytes());
+    const v = speed();
+    return [
+      `${formatBytes(doneBytes())} / ${formatBytes(total)}`,
+      v !== null && v > 0 ? `${formatBytes(v)}/s` : null,
+      v !== null && v > 0 && total > doneBytes() ? `${formatEta((total - doneBytes()) / v)} left` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  };
+
+  const hubItem = (r: HubRow) => (
+    <ListItem
+      leading={check(r.export.dir)}
+      title={<div>{r.chain ? `${r.model.name} · window ${r.export.variant} (deverb/denoise chain)` : r.model.name}</div>}
+      body={
+        <div class="ds-muted">
+          {[r.model.modelType, `by ${r.model.author}`, `license: ${r.model.license}`, formatBytes(scopeBytes(r.export, scope()).size)].filter(Boolean).join(" · ")}
+        </div>
+      }
+      actions={hubStatus(r)}
+      selected={picked().has(r.export.dir)}
+      onClick={!running() ? () => toggle(r.export.dir) : undefined}
+    />
+  );
 
   return (
     <Modal
@@ -295,6 +411,14 @@ export function ManageModels(props: ManageModelsProps) {
     >
       <div class="st-import">
         <div class="st-manage-scope">
+          <InputField
+            wrapperClass="st-manage-search"
+            placeholder="Search models"
+            aria-label="Search models"
+            value={query()}
+            onInput={setQuery}
+            onEscape={() => setQuery("")}
+          />
           <span>Download</span>
           <Select
             aria-label="Files to download"
@@ -303,7 +427,7 @@ export function ManageModels(props: ManageModelsProps) {
             disabled={running()}
             onChange={(v) => setScope(v)}
           />
-          <span class="ds-muted">
+          <span class="ds-muted st-manage-hint">
             Models picked in the model list download their graphs for the job's backend when they first run.
           </span>
         </div>
@@ -334,56 +458,65 @@ export function ManageModels(props: ManageModelsProps) {
           <Show when={index() && groups().length === 0}>
             <EmptyState icon="collection">The hub lists no models.</EmptyState>
           </Show>
-          <For each={groups()}>
-            {([family, familyRows]) => (
-              <>
-                <div class="ds-label-sm st-import-family">
-                  {FAMILY_LABELS[family]} · {familyRows.filter((r) => r.export.installed).length}/{familyRows.length} installed
-                </div>
-                <For each={familyRows}>
+          <Show when={index() && groups().length > 0 && shownGroups().length === 0 && shownLocal().length === 0}>
+            <EmptyState icon="search">No model matches “{query()}”.</EmptyState>
+          </Show>
+          <For each={shownGroups()}>
+            {(g) => (
+              <GroupBox
+                class="st-manage-group"
+                title={
+                  <span>
+                    {g.label} · {g.rows.filter((r) => r.export.installed).length}/{g.rows.length} installed
+                    {g.shown.length < g.rows.length ? ` · ${g.shown.length} shown` : ""}
+                  </span>
+                }
+                collapsible
+                collapsed={!isOpen(g.family)}
+                onToggle={() => toggleGroup(g.family)}
+              >
+                <Show when={isOpen(g.family)}>
+                  <For each={g.shown}>{(r) => hubItem(r)}</For>
+                </Show>
+              </GroupBox>
+            )}
+          </For>
+          <Show when={shownLocal().length > 0}>
+            <GroupBox
+              class="st-manage-group"
+              title={<span>In the models folder, not on the hub · {localRows().length}</span>}
+              collapsible
+              collapsed={!isOpen(LOCAL_GROUP)}
+              onToggle={() => toggleGroup(LOCAL_GROUP)}
+            >
+              <Show when={isOpen(LOCAL_GROUP)}>
+                <For each={shownLocal()}>
                   {(r) => (
                     <ListItem
-                      leading={check(r.export.dir)}
-                      title={<div>{r.chain ? `${r.model.name} · window ${r.export.variant} (deverb/denoise chain)` : r.model.name}</div>}
-                      body={
-                        <div class="ds-muted">
-                          {[r.model.modelType, `by ${r.model.author}`, `license: ${r.model.license}`, formatBytes(scopeBytes(r.export, scope()).size)]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </div>
-                      }
-                      actions={hubStatus(r)}
-                      selected={picked().has(r.export.dir)}
-                      onClick={!running() ? () => toggle(r.export.dir) : undefined}
+                      leading={check(r.dir)}
+                      title={<div>{r.name}</div>}
+                      body={<div class="ds-muted">{[FAMILY_LABELS[r.family], r.modelType, r.dir].join(" · ")}</div>}
+                      actions={<span class="ds-muted">{formatBytes(r.bytes)}</span>}
+                      selected={picked().has(r.dir)}
+                      onClick={!running() ? () => toggle(r.dir) : undefined}
                     />
                   )}
                 </For>
-              </>
-            )}
-          </For>
-          <Show when={localRows().length > 0}>
-            <div class="ds-label-sm st-import-family">In the models folder, not on the hub · {localRows().length}</div>
-            <For each={localRows()}>
-              {(r) => (
-                <ListItem
-                  leading={check(r.dir)}
-                  title={<div>{r.name}</div>}
-                  body={<div class="ds-muted">{[FAMILY_LABELS[r.family], r.modelType, r.dir].join(" · ")}</div>}
-                  actions={<span class="ds-muted">{formatBytes(r.bytes)}</span>}
-                  selected={picked().has(r.dir)}
-                  onClick={!running() ? () => toggle(r.dir) : undefined}
-                />
-              )}
-            </For>
+              </Show>
+            </GroupBox>
           </Show>
         </div>
 
         <Show when={current()}>
           {(c) => (
-            <div class="st-import-progress">
-              <span>
-                Downloading {c().name} ({c().index + 1}/{c().count})
-              </span>
+            <div class="st-manage-progress">
+              <div class="st-manage-progress-line">
+                <span class="st-manage-progress-name">
+                  Downloading {c().name} ({c().index + 1}/{c().count})
+                </span>
+                <span class="ds-muted">{overall()}</span>
+              </div>
+              <ProgressBar value={plannedBytes() > 0 ? Math.min(1, doneBytes() / plannedBytes()) : undefined} aria-label="Download progress" />
             </div>
           )}
         </Show>

@@ -154,7 +154,8 @@ pub struct SeparateArgs {
     /// Scale stems that peak above full scale down to it.
     #[arg(long)]
     normalize: bool,
-    /// VRAM limit in GB (GPU backends). Default: the OS budget.
+    /// VRAM limit in GB (GPU backends). Default: the OS budget minus a quarter of it (at least 1 GB); a limit
+    /// given here may go up to the budget minus 1 GB.
     #[arg(long)]
     vram_limit_gb: Option<f64>,
 }

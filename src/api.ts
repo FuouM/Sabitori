@@ -229,6 +229,10 @@ export const GIB = 1024 ** 3;
 export function vramHeadroom(budget: number): number {
   return Math.max(GIB, Math.floor(budget / 4));
 }
+/** The most a VRAM limit set by hand may be: the OS budget minus 1 GB (`gpu::Gpu::ceiling`). */
+export function vramCeiling(budget: number): number {
+  return Math.max(0, budget - GIB);
+}
 
 export function formatGb(bytes: number): string {
   return `${(bytes / GIB).toFixed(1)} GB`;

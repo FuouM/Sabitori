@@ -26,6 +26,78 @@
     flex: 0 0 auto;
     width: 190px;
   }
+  /* Model picker (ModelPicker.tsx). TODO(soulwindow): a searchable Select with sections. */
+  .st-picker {
+    position: relative;
+    display: flex;
+  }
+  .st-picker-trigger {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    text-align: left;
+  }
+  .st-picker-value {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .st-picker-pop {
+    position: fixed;
+    z-index: var(--z-dropdown);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 4px;
+    background: var(--sys-menu-bg);
+    border: 1px solid var(--sys-menu-border);
+    box-shadow: var(--sw-menu-shadow);
+  }
+  .st-picker-list {
+    max-height: min(60vh, 520px);
+    overflow: auto;
+  }
+  .st-picker-section {
+    position: sticky;
+    top: 0;
+    padding: 4px 6px 3px;
+    font-weight: 600;
+    background: var(--sys-menu-bg);
+    border-bottom: 1px solid var(--sys-border-medium);
+    color: var(--sys-control-text);
+  }
+  [role="group"] + [role="group"] > .st-picker-section {
+    margin-top: 6px;
+  }
+  .st-picker-group {
+    padding: 4px 6px 1px;
+    color: var(--sys-text-secondary);
+  }
+  .st-picker-item {
+    display: grid;
+    grid-template-columns: 18px 1fr;
+    align-items: center;
+    min-height: var(--sw-menu-item-h);
+    padding: 0 6px 0 4px;
+    color: var(--sys-control-text);
+    cursor: pointer;
+  }
+  .st-picker-item--active {
+    background: var(--sys-highlight-bg);
+    color: var(--sys-highlight-text);
+  }
+  .st-picker-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .st-picker-empty {
+    padding: 6px;
+  }
   span.st-model {
     flex: 0 1 auto;
     min-width: 0;
@@ -190,6 +262,42 @@
   }
   .st-manage-disk {
     margin-right: auto;
+  }
+  .st-manage-search {
+    flex: 0 1 240px;
+  }
+  .st-manage-hint {
+    flex-basis: 100%;
+  }
+  .st-manage-group {
+    margin-top: 10px;
+  }
+  .st-manage-row-progress {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
+    min-width: 180px;
+    white-space: nowrap;
+  }
+  .st-manage-row-progress .ds-progress-track {
+    width: 100%;
+  }
+  .st-manage-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .st-manage-progress-line {
+    display: flex;
+    gap: 8px;
+  }
+  .st-manage-progress-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .st-import-progress {
     display: flex;

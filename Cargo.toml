@@ -14,8 +14,8 @@ sabitori-core = { path = "crates/sabitori-core" }
 # Working on yojin in a sibling checkout: pass the path as a patch, e.g.
 # cargo build --config 'patch."https://github.com/FuouM/yojin".yojin.path="../yojin/crates/yojin"'
 # (the same for yojin-build), then tag a yojin release and bump the tag here.
-yojin = { git = "https://github.com/FuouM/yojin", tag = "v0.1.2" }
-yojin-build = { git = "https://github.com/FuouM/yojin", tag = "v0.1.2" }
+yojin = { git = "https://github.com/FuouM/yojin", tag = "v0.1.3" }
+yojin-build = { git = "https://github.com/FuouM/yojin", tag = "v0.1.3" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 # api-24 = ORT 1.24: plugin execution providers (the WebGPU EP ships as one).
