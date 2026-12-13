@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="38 38 436 436" width="512" height="512" role="img" aria-label="Sabitori">
+  <!-- The mark for 16-24 px: three bars per half (bars 50 wide, gaps 38) and one middle bar; sabitori-small.svg has four.
+       Teeth and colours as sabitori.svg; the bottom half is the top half turned 180 degrees about the centre. -->
+  <defs>
+    <linearGradient id="grad-top" gradientUnits="userSpaceOnUse" x1="256" y1="155" x2="256" y2="282">
+      <stop offset="0%" stop-color="#f15b29"/>
+      <stop offset="38%" stop-color="#ea592b"/>
+      <stop offset="76%" stop-color="#c36043"/>
+      <stop offset="100%" stop-color="#a26952"/>
+    </linearGradient>
+    <linearGradient id="grad-mid" gradientUnits="userSpaceOnUse" x1="215" y1="200" x2="298" y2="312">
+      <stop offset="0%" stop-color="#b86044"/>
+      <stop offset="35%" stop-color="#917060"/>
+      <stop offset="68%" stop-color="#6b8587"/>
+      <stop offset="100%" stop-color="#489da5"/>
+    </linearGradient>
+    <!-- sabitori.svg's bottom gradient (375,275 -> 145,380) in the turned group's coordinates. -->
+    <linearGradient id="grad-bottom" gradientUnits="userSpaceOnUse" x1="137" y1="237" x2="367" y2="132">
+      <stop offset="0%" stop-color="#2bb6c0"/>
+      <stop offset="35%" stop-color="#29adb9"/>
+      <stop offset="70%" stop-color="#2592bc"/>
+      <stop offset="100%" stop-color="#2280b6"/>
+    </linearGradient>
+    <g id="half">
+      <path d="M143 192A113 113 0 0 1 158.14 135.5L138.32 104.42Q135.08 99.37 139.33 95.13L159.13 75.33Q163.37 71.08 168.42 74.32L199.5 94.14A113 113 0 0 1 226.75 82.85L234.71 46.86Q236 41 242 41L270 41Q276 41 277.29 46.86L285.25 82.85A113 113 0 0 1 312.5 94.14L343.58 74.32Q348.63 71.08 352.87 75.33L372.67 95.13Q376.92 99.37 373.68 104.42L353.86 135.5A113 113 0 0 1 369 189V196A25 25 0 0 1 319 196V130A19 19 0 0 0 281 130V150A25 25 0 0 1 231 150V130A19 19 0 0 0 193 130V262A25 25 0 0 1 143 262Z"/>
+      <path d="M131 168Q131 165 128.08 165.67L110.84 169.65Q105 171 105 177V207Q105 213 110.84 214.35L128.08 218.33Q131 219 131 216Z"/>
+      <rect x="381" y="168" width="22" height="32" rx="11"/>
+    </g>
+  </defs>
+
+  <use href="#half" fill="url(#grad-top)"/>
+  <rect x="231" y="190" width="50" height="132" rx="25" fill="url(#grad-mid)"/>
+  <g transform="rotate(180 256 256)">
+    <use href="#half" fill="url(#grad-bottom)"/>
+  </g>
+</svg>

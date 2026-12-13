@@ -1,0 +1,25 @@
+[package]
+name = "sabitori-core"
+description = "Sabitori engine: ONNX Runtime backends, resource control, separation pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ort.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+realfft.workspace = true
+flacenc.workspace = true
+mp3lame-encoder.workspace = true
+md-5.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+yojin.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+yojin-build.workspace = true

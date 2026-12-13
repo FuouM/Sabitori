@@ -1,0 +1,29 @@
+[package]
+name = "sabitori"
+description = "Fast, resource-bounded vocal and stem separation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+default-run = "sabitori"
+
+[lib]
+name = "sabitori_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+sabitori-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+yojin.workspace = true
+
+# Converter child processes run in a Job Object: cancel kills the whole tree.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

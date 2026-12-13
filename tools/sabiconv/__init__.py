@@ -1,0 +1,34 @@
+"""Sabitori's converter toolkit: what every model converter (`convert.py`, `convert_vr.py`, `convert_apollo.py`)
+shares. The converters build the torch model and define its stages; this package exports, rewrites, measures,
+verifies and writes them.
+
+    uvr          UVR install, model hash and model data (`uvr_dir`, `model_hash`, `model_data`, `secondary_stem`)
+    mdxc_uvr     MDX-C model resolution and torch build, as the installed UVR does it
+    vr_uvr       VR Architecture resolution and UVR's VR pipeline (golden harness and exporter)
+    apollo_uvr   Apollo resolution and UVR's restore loop
+    guard        RAM watchdog, reference torch device (VRAM capped)
+    rewrites     source rewrites on torch modules: R1 GLU, R5 GroupNorm, R6 Concat trees
+    graph        ONNX graph rewrites: R7 `unroll_rnn_graph`, R11 `pad_conv_channels`; `fold_graph`
+    memory       `stage_memory`: activation memory bound of one graph
+    stages       `Stage`, the stage trace pass and export, R10 `compose_chain` / `chain_live`
+    verify       verification audio, ORT CPU sessions and chain runs, SDR
+    manifest     manifest entries, publishing an export folder
+    cli          logging, models dir, the converters' per-model job loop
+
+Importing the package puts the vendored model sources (`tools/vendor`) and the golden helpers (`tools/golden`:
+resampy 0.2.2, librosa 0.9.2's API) on `sys.path`, as the converters and golden scripts import them.
+"""
+
+import os
+import sys
+
+TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _path in (
+    os.path.join(TOOLS, "vendor"),  # librosa092_mel
+    os.path.join(TOOLS, "vendor", "msst"),  # `models.*` as MSST imports them
+    os.path.join(TOOLS, "vendor", "uvr"),  # `lib_v5.*` (MDX23C, VR)
+    os.path.join(TOOLS, "vendor", "lucidrains"),  # `bs_roformer.*` (BS-Roformer v2)
+    os.path.join(TOOLS, "golden"),  # resampy022, librosa09
+):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)

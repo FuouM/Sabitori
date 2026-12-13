@@ -1,0 +1,364 @@
+/* Sabitori app styles. Colours and sizes come from SoulWindow tokens only. */
+@layer app {
+  #app {
+    height: 100vh;
+  }
+  /* The logo (assets/logo) at 15 px: the tiny mark in its own colours; high contrast draws it in the text colour. */
+  .st-logo {
+    background: url("../assets/logo/sabitori-tiny.svg") center / contain no-repeat;
+  }
+  [data-theme="high-contrast"] .st-logo {
+    background: currentColor;
+    mask: url("../assets/logo/sabitori-mono.svg") center / contain no-repeat;
+  }
+  /* TODO(soulwindow): menu rows are one line high; a long label wrapped over the next row. */
+  .daw-menu-label {
+    white-space: nowrap;
+  }
+
+  /* Transport (App.tsx) */
+  .st-model {
+    flex: 1 1 auto;
+    min-width: 160px;
+    max-width: 420px;
+  }
+  .st-family {
+    flex: 0 0 auto;
+    width: 190px;
+  }
+  span.st-model {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* The LCD's source line: plain text in the readout's colour. */
+  .st-lcd-text {
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font: 700 10px/1 var(--sw-font-mono);
+    color: var(--lcd-on);
+  }
+
+  /* Queue: a narrow track list (Queue.tsx) */
+  /* Widths and heights come from the splitters (settings); the caps keep a saved size sane in a smaller window. */
+  .st-queue-dock {
+    max-width: 50vw;
+  }
+  .st-queue {
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .st-hint {
+    padding: 6px 8px;
+    font-size: var(--font-sm);
+  }
+  .st-track-name,
+  .st-clip {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .st-track .ds-fill {
+    min-width: 0;
+  }
+  .st-item-progress {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .st-item-progress > :first-child {
+    flex: 0 0 90px;
+  }
+  .st-item-progress > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .st-error {
+    color: var(--sys-danger);
+    white-space: pre-wrap;
+  }
+  .st-status-progress {
+    width: 160px;
+  }
+
+  /* Inspector: group boxes in columns, rows of label + control on one line. */
+  .st-inspector {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: auto;
+    padding: 8px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    align-content: start;
+    align-items: start;
+    gap: 8px;
+  }
+  .st-inspector .group-box {
+    margin: 0;
+  }
+  .st-inspector .ds-settings-row {
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding: 2px 0;
+  }
+  .st-inspector .ds-settings-row-label {
+    flex: 0 0 auto;
+    min-width: 0;
+    white-space: nowrap;
+  }
+  .st-inspector .ds-settings-row-control {
+    flex: 1 1 auto;
+    justify-content: flex-end;
+  }
+  .st-inspector .ds-settings-row-control > .ds-select,
+  .st-inspector .ds-settings-row-control > .ds-segmented-switch {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: 220px;
+  }
+  .st-inspector .ds-segmented-btn {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 0 4px;
+  }
+  .st-path-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 0;
+  }
+  .st-path,
+  .st-summary,
+  .st-writes {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--font-sm);
+  }
+  .st-summary {
+    padding: 0 0 2px;
+    text-align: right;
+  }
+  /* Ensemble models (Recipe.tsx) */
+  .st-pick-list {
+    max-height: 96px;
+    overflow: auto;
+    margin: 2px 0;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--sys-border-medium);
+  }
+
+  /* Import models dialog (Models.tsx) */
+  .st-import {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .st-import-list {
+    max-height: 45vh;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+  }
+  .st-import-family {
+    margin: 8px 0 2px;
+  }
+  .st-import-progress {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .st-import-bar {
+    flex: 1 1 auto;
+  }
+  .st-convert-log {
+    margin: 0;
+    height: 180px;
+    overflow: auto;
+    padding: 4px 6px;
+    font-size: var(--font-sm);
+    white-space: pre-wrap;
+    word-break: break-all;
+    border: 1px solid var(--sys-border-medium);
+    background: var(--sys-window-bg);
+    color: var(--sys-window-text);
+  }
+  .st-convert-err {
+    color: var(--sys-danger);
+  }
+
+  /* VRAM meter (VramMeter.tsx). TODO(soulwindow): a meter with limit/threshold marks belongs upstream. */
+  .st-vram-bar {
+    position: relative;
+    display: inline-block;
+    width: 120px;
+    height: 8px;
+    border: 1px solid var(--sys-border-dark);
+    background: var(--sys-control-bg);
+    overflow: hidden;
+  }
+  .st-vram-bar--tripped {
+    border-color: var(--sys-error-text);
+  }
+  /* The 4 GB the system keeps (and anything above a user cap): past the job limit. */
+  .st-vram-headroom {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    background: var(--sys-border-medium);
+  }
+  .st-vram-fill {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    background: var(--sys-accent);
+  }
+  .st-vram-fill--over {
+    background: var(--sys-error-text);
+  }
+  .st-vram-mark {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    margin-left: -1px;
+  }
+  .st-vram-limit {
+    background: var(--sys-window-text);
+  }
+  .st-vram-plan {
+    background: var(--sys-success-accent);
+  }
+  .st-vram-peak {
+    background: var(--sys-text-muted);
+  }
+  .st-vram-compact {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  /* Player lanes (Player.tsx) on SoulWindow's timeline surface. */
+  .st-lanes {
+    max-height: 60vh;
+  }
+  .st-lane-heads {
+    display: flex;
+    flex-direction: column;
+    width: 140px;
+    flex: none;
+    border-right: 1px solid var(--sys-border-dark);
+  }
+  .st-lane-head {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    padding: 0 8px;
+    border: 0;
+    border-bottom: 1px solid var(--sys-border-medium);
+    background: var(--sys-control-bg);
+    color: var(--sys-control-text);
+    text-align: left;
+    cursor: pointer;
+  }
+  .st-lane-head:hover {
+    background: var(--sys-button-hover);
+  }
+  .st-lane-head--active,
+  .st-lane-head--active:hover {
+    background: var(--sys-highlight-bg);
+    color: var(--sys-highlight-text);
+  }
+  .st-lane-title {
+    font-size: var(--font-sm);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .st-lane-icon {
+    position: relative;
+    display: inline-block;
+    width: 14px;
+    height: 14px;
+    margin-right: 5px;
+    vertical-align: -2px;
+  }
+  /* Lucide's stroke icons. */
+  .st-lane-icon svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  /* A stem without that part ("No Drums"): its icon struck through. */
+  .st-lane-icon--without::after {
+    content: "";
+    position: absolute;
+    left: -1px;
+    right: -1px;
+    top: 50%;
+    border-top: 1.5px solid currentColor;
+    transform: rotate(-45deg);
+  }
+  .st-lane-note {
+    font-size: var(--font-xs);
+    white-space: nowrap;
+  }
+  .st-lane-head--active .st-lane-note {
+    color: inherit;
+  }
+  .st-lane-area {
+    cursor: pointer;
+    touch-action: none;
+  }
+  .st-lane {
+    position: absolute;
+    left: 0;
+    right: 0;
+  }
+  .st-lane--active {
+    background: var(--tl-lane-alt);
+  }
+  .st-playhead {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--tl-playhead);
+    pointer-events: none;
+  }
+  .st-wave-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .st-player-hint {
+    flex: none;
+    padding: 4px 8px;
+    border-top: 1px solid var(--sys-border-dark);
+    font-size: var(--font-sm);
+  }
+}

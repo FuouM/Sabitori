@@ -1,0 +1,441 @@
+{
+  "format": 1,
+  "models": {
+    "Kim_Vocal_2.onnx": {
+      "family": "mdxNet",
+      "hash": "970b3f9492014d18fefeedfe4773cb42",
+      "author": "KimberleyJensen",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "kuielab_a_bass.onnx": {
+      "family": "mdxNet",
+      "hash": "6703e39f36f18aa7855ee1047765621d",
+      "author": "KUIELab",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The KUIELab MDX-Net code is MIT; no license is stated for the weights."
+    },
+    "kuielab_a_drums.onnx": {
+      "family": "mdxNet",
+      "hash": "dc41ede5961d50f277eb846db17f5319",
+      "author": "KUIELab",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The KUIELab MDX-Net code is MIT; no license is stated for the weights."
+    },
+    "kuielab_a_other.onnx": {
+      "family": "mdxNet",
+      "hash": "26d308f91f3423a67dc69a6d12a8793d",
+      "author": "KUIELab",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The KUIELab MDX-Net code is MIT; no license is stated for the weights."
+    },
+    "kuielab_a_vocals.onnx": {
+      "family": "mdxNet",
+      "hash": "5f6483271e1efb9bfb59e4a3e6d4d098",
+      "author": "KUIELab",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The KUIELab MDX-Net code is MIT; no license is stated for the weights."
+    },
+    "kuielab_b_vocals.onnx": {
+      "family": "mdxNet",
+      "hash": "6b31de20e84392859a3d09d43f089515",
+      "author": "KUIELab",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The KUIELab MDX-Net code is MIT; no license is stated for the weights."
+    },
+    "Reverb_HQ_By_FoxJoy.onnx": {
+      "family": "mdxNet",
+      "hash": "cd5b2989ad863f116c855db1dfe24e39",
+      "author": "FoxJoy",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR-MDX-NET-Inst_full_292.onnx": {
+      "family": "mdxNet",
+      "hash": "b06327a00d5e5fbc7d96e1781bbdb596",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR-MDX-NET-Inst_HQ_1.onnx": {
+      "family": "mdxNet",
+      "hash": "291c2049608edb52648b96e27eb80e95",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR-MDX-NET-Inst_HQ_3.onnx": {
+      "family": "mdxNet",
+      "hash": "55657dd70583b0fedfba5f67df11d711",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR-MDX-NET-Inst_Main.onnx": {
+      "family": "mdxNet",
+      "hash": "1c56ec0224f1d559c42fd6fd2a67b154",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR-MDX-NET_Crowd_HQ_1.onnx": {
+      "family": "mdxNet",
+      "hash": "b02be2d198d4968a121030cf8950b492",
+      "author": "aufr33",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR-MDX-NET_Main_438.onnx": {
+      "family": "mdxNet",
+      "hash": "e7324c873b1f615c35c1967f912db92a",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR_MDXNET_1_9703.onnx": {
+      "family": "mdxNet",
+      "hash": "a3cd63058945e777505c01d2507daf37",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR_MDXNET_2_9682.onnx": {
+      "family": "mdxNet",
+      "hash": "d94058f8c7f1fae4164868ae8ae66b20",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR_MDXNET_3_9662.onnx": {
+      "family": "mdxNet",
+      "hash": "d7bff498db9324db933d913388cba6be",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR_MDXNET_KARA.onnx": {
+      "family": "mdxNet",
+      "hash": "2f5501189a2f6db6349916fabe8c90de",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR_MDXNET_KARA_2.onnx": {
+      "family": "mdxNet",
+      "hash": "1d64a6d2c30f709b8c9b4ce1366d96ee",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "aspiration_mel_band_roformer_sdr_18.9845.ckpt": {
+      "family": "mdxC",
+      "hash": "8f3de8e3c99566c4258e2be2b9a35a86",
+      "author": "Sucial (SUC-DriverOld), fine-tuned from viperx's Mel-Roformer",
+      "sourceUrl": "https://huggingface.co/Sucial/Aspiration_Mel_Band_Roformer",
+      "license": "CC-BY-NC-SA-4.0",
+      "licenseUrl": "https://huggingface.co/Sucial/Aspiration_Mel_Band_Roformer"
+    },
+    "aufr33-jarredou_DrumSep_model_mdx23c_ep_141_sdr_10.8059.ckpt": {
+      "family": "mdxC",
+      "hash": "b1e6014529f71b38dae30aec978c8eb4",
+      "author": "aufr33, jarredou",
+      "sourceUrl": "https://github.com/jarredou/models/releases/tag/aufr33-jarredou_MDX23C_DrumSep_model_v0.1",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The original release page is no longer online."
+    },
+    "becruily_guitar.ckpt": {
+      "family": "mdxC",
+      "hash": "1a93344c21de461cdf9bc6cddb95751d",
+      "author": "becruily",
+      "sourceUrl": "https://huggingface.co/becruily/mel-band-roformer-guitar",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "BS_Inst_EXP_VRL.ckpt": {
+      "family": "mdxC",
+      "hash": "490993ba65cd8b61a97a7c61650ddb7d",
+      "author": "unwa",
+      "sourceUrl": "https://huggingface.co/pcunwa/BS-Roformer-Inst-EXP-Value-Residual",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "deverb_bs_roformer_8_256dim_8depth.ckpt": {
+      "family": "mdxC",
+      "hash": "8318a54fe1278ddcf78aad32145c0a6f",
+      "author": "anvuew",
+      "sourceUrl": "https://huggingface.co/anvuew/dereverb_bs_roformer",
+      "license": "GPL-3.0",
+      "licenseUrl": "https://huggingface.co/anvuew/dereverb_bs_roformer"
+    },
+    "drumsep_5stems_mdx23c_jarredou.ckpt": {
+      "family": "mdxC",
+      "hash": "89de208c7ea8d53bc0813cb792423458",
+      "author": "jarredou",
+      "sourceUrl": "https://github.com/jarredou/models/releases/tag/DrumSep",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The original release page is no longer online."
+    },
+    "Karaoke_GaboxV1.ckpt": {
+      "family": "mdxC",
+      "hash": "660e6f7c9c854144331f919bb0f0b97b",
+      "author": "Gabox (GaboxR67)",
+      "sourceUrl": "https://huggingface.co/GaboxR67/MelBandRoformers",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "MDX23C_D1581.ckpt": {
+      "family": "mdxC",
+      "hash": "c09f714d978b41d718facfe3427e6001",
+      "author": "UVR team (Anjok07, aufr33); MDX23C by ZFTurbo",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "Trainer not stated per model: UVR credits its core developers for its models and ZFTurbo for MDX23C."
+    },
+    "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt": {
+      "family": "mdxC",
+      "hash": "8d306349be961bd1de6b02ee598920b3",
+      "author": "aufr33, viperx",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "melband_roformer_instvox_duality_v2.ckpt": {
+      "family": "mdxC",
+      "hash": "9fb197af219c5172ea38703a33aceb79",
+      "author": "unwa",
+      "sourceUrl": "https://huggingface.co/pcunwa/Mel-Band-Roformer-InstVoc-Duality",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "model_bandit_plus_dnr_sdr_11.47.ckpt": {
+      "family": "mdxC",
+      "hash": "3bff56e6709357854e71cb2e7802733a",
+      "author": "Bandit: Watcharasupat, Wu, Orife et al.; checkpoint released by ZFTurbo",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v.1.0.3",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The Bandit authors' own weights (https://zenodo.org/records/10160698) are CC-BY-NC-4.0; whether this checkpoint is those weights is not confirmed."
+    },
+    "model_bs_roformer_ep_17_sdr_9.6568.ckpt": {
+      "family": "mdxC",
+      "hash": "7ee16dafb42030bb7534c86fbdf84b08",
+      "author": "ZFTurbo",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.12",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/issues/254",
+      "note": "MIT as stated by ZFTurbo in a GitHub comment; trained on MUSDB18-HQ, whose license may restrict commercial use."
+    },
+    "model_bs_roformer_ep_317_sdr_12.9755.ckpt": {
+      "family": "mdxC",
+      "hash": "53f707017bfcbb56f5e1bfac420d6732",
+      "author": "viperx",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "model_mdx23c_ep_271_l1_freq_72.2383.ckpt": {
+      "family": "mdxC",
+      "hash": "c7500d7fdb1c0fc24b14b698515462d2",
+      "author": "wesleyr36 (released by ZFTurbo)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.10",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt": {
+      "family": "mdxC",
+      "hash": "63e41acc264bf681a73aa9f7e5f606cc",
+      "author": "viperx",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "model_scnet_ep_36_sdr_10.0891.ckpt": {
+      "family": "mdxC",
+      "hash": "cf802ff5fbf13b7b88dfeaab9a81bd2d",
+      "author": "ZFTurbo (SCNet by starrytong)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.15",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "model_scnet_ep_54_sdr_9.8051.ckpt": {
+      "family": "mdxC",
+      "hash": "85b1955d57c0719e94e832eaaeceb0a8",
+      "author": "ZFTurbo (SCNet by starrytong)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.13",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "13_SP-UVR-4B-44100-1.pth": {
+      "family": "vr",
+      "hash": "74b3bc5fa2b69f29baf7839b858bc679",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "14_SP-UVR-4B-44100-2.pth": {
+      "family": "vr",
+      "hash": "3e18f639b11abea7361db1a4a91c2559",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "16_SP-UVR-MID-44100-2.pth": {
+      "family": "vr",
+      "hash": "0d0e6d143046b0eecc41a22e60224582",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "17_HP-Wind_Inst-UVR.pth": {
+      "family": "vr",
+      "hash": "0ec76fd9e65f81d8b4fbd13af4826ed8",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "1_HP-UVR.pth": {
+      "family": "vr",
+      "hash": "b5f988cd3e891dca7253bf5f0f3427c7",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "2_HP-UVR.pth": {
+      "family": "vr",
+      "hash": "941f3f7f0b0341f12087aacdfef644b1",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "3_HP-Vocal-UVR.pth": {
+      "family": "vr",
+      "hash": "da2d37b8be2972e550a409bae08335aa",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "4_HP-Vocal-UVR.pth": {
+      "family": "vr",
+      "hash": "911d4048eee7223eca4ee0efb7d29256",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "5_HP-Karaoke-UVR.pth": {
+      "family": "vr",
+      "hash": "f6ea8473ff86017b5ebd586ccacf156b",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "6_HP-Karaoke-UVR.pth": {
+      "family": "vr",
+      "hash": "6b5916069a49be3fe29d4397ecfd73fa",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "9_HP2-UVR.pth": {
+      "family": "vr",
+      "hash": "827213b316df36b52a1f3d04fec89369",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR-BVE-4B_SN-44100-1.pth": {
+      "family": "vr",
+      "hash": "944950a9c5963a5eb70b445d67b7068a",
+      "author": "UVR team (Anjok07, aufr33)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR-De-Echo-Aggressive.pth": {
+      "family": "vr",
+      "hash": "6857b2972e1754913aad0c9a1678c753",
+      "author": "FoxJoy",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR-DeEcho-DeReverb.pth": {
+      "family": "vr",
+      "hash": "0fb9249ffe4ffc38d7b16243f394c0ff",
+      "author": "FoxJoy",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR-DeNoise-Lite.pth": {
+      "family": "vr",
+      "hash": "51ea8c43a6928ed3c10ef5cb2707d57b",
+      "author": "FoxJoy",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "UVR-DeNoise.pth": {
+      "family": "vr",
+      "hash": "44c55d8b5d2e3edea98c2b2bf93071c7",
+      "author": "FoxJoy",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null
+    },
+    "Default_Model.bin": {
+      "family": "apollo",
+      "hash": "6ac70f3230878a7084e084f49ab820ed",
+      "author": "Kai Li (JusperLee), Yi Luo",
+      "sourceUrl": "https://huggingface.co/JusperLee/Apollo",
+      "license": "CC-BY-SA-4.0",
+      "licenseUrl": "https://huggingface.co/JusperLee/Apollo",
+      "note": "Attributed from its file name and config (Apollo's released pytorch_model.bin, renamed by UVR)."
+    },
+    "Vocal_Restore.ckpt": {
+      "family": "apollo",
+      "hash": "5f740abe31e74c49d0a3b46613888b6d",
+      "author": "Lew",
+      "sourceUrl": "https://github.com/deton24/Lew-s-vocal-enhancer-for-Apollo-by-JusperLee/releases",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "Fine-tuned from Apollo (CC-BY-SA-4.0); the link is a repost, not an official release by Lew."
+    }
+  }
+}

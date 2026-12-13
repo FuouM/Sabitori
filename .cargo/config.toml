@@ -1,0 +1,3 @@
+[build]
+# Leave CPU headroom for interactive use while building; adjust to taste.
+jobs = 6

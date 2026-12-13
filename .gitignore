@@ -1,0 +1,33 @@
+# Build output
+/target
+/dist
+/node_modules
+/src-tauri/gen
+/release
+
+# Repo-local toolchains (Rust, uv + Python), machine settings, logs, scratch audio
+/.rust
+/.tools
+/env.local.ps1
+/.logs
+/.scratch
+
+# Upstream clones, retired code, local models
+/.references
+/.deprecated
+/models
+
+# ONNX Runtime binaries (..\yojin\download_ort.ps1 -Dest .)
+/onnxruntime.dll
+/DirectML.dll
+/onnxruntime_providers_webgpu.dll
+/dxcompiler.dll
+/vulkan-1.dll
+
+# Python tooling
+__pycache__/
+.venv/
+
+# rustfmt backups, MSVC debug info
+**/*.rs.bk
+*.pdb

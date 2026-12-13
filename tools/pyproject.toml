@@ -1,0 +1,47 @@
+[project]
+name = "sabitori-tools"
+version = "0.1.0"
+description = "Sabitori reference harness: upstream UVR algorithms (golden outputs) and model exporters"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # audioread, pyrubberband (Windows) and six: imported by UVR's vendored spec_utils / pyrb (vendor/uvr)
+    "audioread>=3.0",
+    "beartype>=0.18",
+    "einops>=0.8",
+    # publish_hf.py: uploads the converted models to the Hugging Face model repo
+    "huggingface-hub>=0.34",
+    "librosa>=0.10",
+    "numpy>=1.26,<2.3",
+    "onnx>=1.17",
+    # Apollo (vendor/msst/models/look2hear): Default_Model.bin pickles its model_args as an omegaconf DictConfig
+    "omegaconf>=2.3",
+    "onnxruntime-directml>=1.20",
+    "packaging>=23",
+    "pyyaml>=6.0",
+    "pyrubberband>=0.3",
+    "rotary-embedding-torch>=0.8",
+    "scipy>=1.11",
+    "six>=1.16",
+    "soundfile>=0.12",
+    "torch>=2.4",
+    # Bandit (vendor/msst/models/bandit): torchaudio Spectrogram/InverseSpectrogram and filterbank helpers
+    "torchaudio>=2.4",
+]
+
+# Diagnostics: `py-spy dump --pid N` on stalled reference/export jobs.
+[dependency-groups]
+dev = ["py-spy>=0.4"]
+
+[tool.uv]
+package = false
+
+# CUDA wheels: golden references and export checks run on an NVIDIA GPU
+# (fp32, TF32 off); `--device cpu` still works without CUDA.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchaudio = { index = "pytorch-cu128" }
