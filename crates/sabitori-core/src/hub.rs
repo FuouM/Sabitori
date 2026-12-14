@@ -137,7 +137,7 @@ impl BackendBytes {
 impl HubModel {
     /// The export the catalog runs: MDX-Net its only one (variant 0), MDX-C the smallest segment,
     /// VR the 512 window (else the first that is not the deverb/denoise chain's 256 window), Apollo
-    /// the 5 s chunk (else the first).
+    /// the 5 s chunk (else the first), SAM-Audio fp16 (else fp32).
     pub fn default_export(&self) -> Option<&HubExport> {
         let by = |v: usize| self.exports.iter().find(|e| e.variant == v);
         match self.family {
@@ -145,6 +145,7 @@ impl HubModel {
             Family::MdxC => self.exports.first(),
             Family::Vr => by(512).or_else(|| self.exports.iter().find(|e| e.variant != vr::DENOISER_WINDOW)),
             Family::Apollo => by(apollo::DEFAULT_CHUNK_SECONDS).or(self.exports.first()),
+            Family::SamAudio => self.exports.first(),
         }
     }
 

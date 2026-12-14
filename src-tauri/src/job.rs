@@ -29,6 +29,7 @@ use sabitori_core::{
     hub::Fetcher,
     mdx::MdxOptions,
     recipe::{Chain, ModelOptions, Recipe},
+    sam_audio::SamOptions,
     separate::{Feed, FileError, FileResult, Job, QueueEvent, Separator, StemChoice},
     vr::VrOptions,
 };
@@ -65,6 +66,9 @@ pub struct StartJob {
     /// Apollo overlap (0–50); absent = UVR's default.
     #[serde(default = "default_apollo_overlap")]
     apollo_overlap: usize,
+    /// SAM-Audio steps, chunking and seed; absent = its defaults.
+    #[serde(default)]
+    sam: SamOptions,
     /// VR settings; absent = UVR's defaults (batch comes from `batch`).
     #[serde(default)]
     vr: VrOptions,
@@ -569,6 +573,7 @@ fn engine_job(job: &StartJob) -> Job {
             mdxc_overlap: job.mdxc_overlap,
             mdxc_stem: job.mdxc_stem.clone(),
             apollo_overlap: job.apollo_overlap,
+            sam: job.sam.clone(),
             vr: VrOptions { batch: job.batch, ..job.vr.clone() },
         },
         stems: job.stems,

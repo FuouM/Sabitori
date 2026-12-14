@@ -43,6 +43,7 @@ use crate::{
         self, ALL_STEMS, BACKING, BACKING_LABEL, Chain, Ensemble, EnsembleStems, INSTRUMENTAL, LEAD, LEAD_LABEL, ModelOptions, Recipe,
         StemClass, VOCALS,
     },
+    sam_audio::{self, SamAudioModel, SamStem},
     uvr,
     vr::{self, VrModel},
 };
@@ -141,6 +142,16 @@ impl Job {
             ensure!(
                 matches!(self.recipe, Recipe::Single { .. }) && self.chain.is_empty(),
                 "Apollo restores audio on its own; it cannot be part of an ensemble or a chain"
+            );
+        }
+        if models.iter().any(|m| model_kind(m) == Kind::SamAudio) {
+            ensure!(
+                matches!(self.recipe, Recipe::Single { .. }) && self.chain.is_empty(),
+                "SAM-Audio separates on its own; it cannot be part of an ensemble or a chain"
+            );
+            ensure!(
+                self.stems == StemChoice::Both || self.options.mdxc_stem.is_some(),
+                "primary/secondary-only output of SAM-Audio needs a stem (one of its prompts)"
             );
         }
         for m in StemClass::ALL.iter().flat_map(|&c| [self.chain.secondary.mdx.get(c), self.chain.secondary.vr.get(c)]).flatten() {
@@ -415,6 +426,7 @@ enum Loaded {
     Mdxc(Box<MdxcModel>),
     Vr(Box<VrModel>),
     Apollo(Box<ApolloModel>),
+    SamAudio(Box<SamAudioModel>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +435,7 @@ enum Kind {
     Mdxc,
     Vr,
     Apollo,
+    SamAudio,
 }
 
 /// The family of the export in `dir`, from its manifest's `family` / `modelType` (an unreadable
@@ -433,9 +446,15 @@ fn model_kind(dir: &Path) -> Kind {
     match (field("family"), field("modelType")) {
         (Some(mdx::FAMILY), _) => Kind::Mdx,
         (Some("vr"), _) => Kind::Vr,
+        (Some(sam_audio::FAMILY), _) => Kind::SamAudio,
         (_, Some(apollo::MODEL_TYPE)) => Kind::Apollo,
         _ => Kind::Mdxc,
     }
+}
+
+/// [`ModelKey::batch`] of a SAM-Audio model: its plan's inputs (chunk length, channels).
+fn sam_key(o: &sam_audio::SamOptions) -> usize {
+    (o.chunk_seconds * 1000.0).round() as usize * 2 + usize::from(o.mono)
 }
 
 pub struct Separator {
@@ -582,6 +601,29 @@ impl Separator {
             };
             let path = run.out_dir.join(apollo::output_name(&run.base, job.format.extension()));
             run.save(apollo::STEM, path, restored);
+            return Ok(());
+        }
+        if info.kind == Kind::SamAudio {
+            let stems = match self.run_model(run, model, StepRole::Main, src)? {
+                Raw::SamAudio(s) => s,
+                _ => unreachable!("SAM-Audio model"),
+            };
+            // A selected prompt: its stem and the mix without it, as a two-stem model's pair.
+            // Every prompt: each stem.
+            let pair = job.options.mdxc_stem.is_some();
+            for SamStem { stem, target, residual_stem, residual } in stems {
+                let mut outs = Vec::with_capacity(2);
+                if !pair || job.stems != StemChoice::Secondary {
+                    outs.push((stem, target));
+                }
+                if pair && job.stems != StemChoice::Primary {
+                    outs.push((residual_stem, residual));
+                }
+                for (name, mut audio) in outs {
+                    let path = run.stem_path(&format!("{}_({})", run.base, name));
+                    self.save_with_message(run, &name, path, &mut audio)?;
+                }
+            }
             return Ok(());
         }
         // The vocal splitter's selections (UVR.py check_only_selection_stem, SeperateAttributes.__init__).
@@ -897,7 +939,7 @@ impl Separator {
                 let v = match_len(&self.denoise(run, denoiser, &v, false)?.0, mix.len());
                 *a = subtract(mix.clone(), &v);
             }
-            Raw::Mdxc(MdxcSources::Array(_)) | Raw::Vr(_) | Raw::Apollo(_) => {}
+            Raw::Mdxc(MdxcSources::Array(_)) | Raw::Vr(_) | Raw::Apollo(_) | Raw::SamAudio(_) => {}
         }
         Ok(())
     }
@@ -937,6 +979,8 @@ impl Separator {
                 Kind::Mdx => job.options.mdx.batch,
                 Kind::Mdxc | Kind::Apollo => 1,
                 Kind::Vr => job.options.vr.batch,
+                // The plan depends on the chunk length and the channel count: a new one reloads.
+                Kind::SamAudio => sam_key(&job.options.sam),
             },
         };
         if self.model.as_ref().is_some_and(|(k, _)| *k == key) {
@@ -968,6 +1012,11 @@ impl Separator {
                     batch: None,
                 });
                 Loaded::Apollo(Box::new(m))
+            }
+            Kind::SamAudio => {
+                let m = SamAudioModel::load(&self.rt, path, s, &memory.guard, budget, &job.options.sam)?;
+                (run.events)(Event::Planned { estimate: m.estimate, budget, runs_per_chunk: 1, batch: Some(m.batch) });
+                Loaded::SamAudio(Box::new(m))
             }
             Kind::Mdx => {
                 let m = MdxModel::load(&self.rt, path, s, job.options.mdx.batch, budget)?;
@@ -1030,6 +1079,7 @@ impl Separator {
             Loaded::Mdxc(m) => m.runs(src.mix.len(), opts.mdxc_overlap),
             Loaded::Vr(m) => m.runs(vr_input.0.len(), vr_input.1, &opts.vr)?,
             Loaded::Apollo(m) => m.runs(src.mix.len(), opts.apollo_overlap),
+            Loaded::SamAudio(m) => m.runs(vr_input.0.len(), vr_input.1, opts.mdxc_stem.as_deref(), &opts.sam)?,
         };
         let stage = Instant::now();
         let step = profile::span("step");
@@ -1053,6 +1103,11 @@ impl Separator {
                 (Raw::Vr(stems), m.inference_seconds)
             }
             Loaded::Apollo(m) => (Raw::Apollo(m.restore(&src.mix, opts.apollo_overlap, ro, &mut progress)?), m.inference_seconds),
+            Loaded::SamAudio(m) => {
+                // At the file's own rate (the codec resamples to 48 kHz once).
+                let stems = m.separate(&vr_input.0, vr_input.1, src.mix.len(), opts.mdxc_stem.as_deref(), &opts.sam, ro, &mut progress)?;
+                (Raw::SamAudio(stems), m.inference_seconds)
+            }
         };
         drop(progress);
         drop(step);
@@ -1170,6 +1225,8 @@ enum Raw {
     /// Primary, secondary.
     Vr(Vec<(String, Stereo)>),
     Apollo(Stereo),
+    /// Per prompt: the stem and the mix without it.
+    SamAudio(Vec<SamStem>),
 }
 
 /// What installed UVR's `SeperateMDXC.demix` returns: a dict of named
@@ -1266,6 +1323,7 @@ fn stems(info: &ModelInfo, raw: Raw, mix: &Stereo, role: Role, invert_spec: bool
         }
         Raw::Mdxc(sources) => mdxc_stems(info, sources, mix, role, invert_spec, pair)?,
         Raw::Apollo(_) => bail!("Apollo restores audio; it has no stems to combine"),
+        Raw::SamAudio(_) => bail!("SAM-Audio writes its stems itself; it has no stems to combine"),
     })
 }
 
@@ -1466,6 +1524,17 @@ impl ModelInfo {
                 mdxc: None,
                 flags: ModelFlags::default(),
             },
+            Kind::SamAudio => {
+                let m = sam_audio::Manifest::read(path)?;
+                Self {
+                    path: path.to_owned(),
+                    kind,
+                    basename: m.source.file.clone(),
+                    primary: ALL_STEMS.to_owned(),
+                    mdxc: None,
+                    flags: ModelFlags::default(),
+                }
+            }
         })
     }
 
