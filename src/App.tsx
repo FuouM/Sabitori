@@ -36,7 +36,7 @@ import { downloadApi, type HubIndex } from "./downloadApi";
 import { Models } from "./Models";
 import { createQueue, QueueList } from "./Queue";
 import { buildRecipe, DROPPED_SETTINGS, ensembleMembers, isAllStems, RECIPE_DEFAULTS, RecipePanel, type RecipeSettings } from "./Recipe";
-import { apolloExport, ApolloOptionsPanel, FAMILY_DEFAULTS, VrOptionsPanel, type FamilySettings } from "./FamilyOptions";
+import { apolloExport, ApolloOptionsPanel, FAMILY_DEFAULTS, SamOptionsPanel, VrOptionsPanel, type FamilySettings } from "./FamilyOptions";
 import { machine, PRESET_LABELS, presetResources, type ResourcePreset, type Resources } from "./resources";
 import { createSettingsSaver, type LoadedSettings } from "./settingsFile";
 import { VramMeter } from "./VramMeter";
@@ -490,6 +490,7 @@ export function App(props: { saved: LoadedSettings }) {
         mdxcStem: mdxcStem(),
         apolloOverlap: settings.apolloOverlap,
         vr: settings.vr,
+        sam: settings.sam,
         denoise: settings.denoise,
         invertSpec: settings.invertSpec,
         stems: twoStem() ? settings.stems : "both",
@@ -903,6 +904,11 @@ export function App(props: { saved: LoadedSettings }) {
                   <ApolloOptionsPanel model={m()} chunk={settings.apolloChunk} overlap={settings.apolloOverlap} busy={busy()} update={update} />
                 </GroupBox>
               )}
+            </Show>
+            <Show when={!ensembleMode() && selected()?.family === "samAudio"}>
+              <GroupBox title={<IconText icon={<Icon name="magic" />}>SAM-Audio</IconText>}>
+                <SamOptionsPanel sam={settings.sam} busy={busy()} update={(sam) => update({ sam })} />
+              </GroupBox>
             </Show>
 
             <GroupBox title={<IconText icon={<Icon name="file-earmark-music" />}>Output</IconText>}>

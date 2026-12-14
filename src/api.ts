@@ -30,13 +30,14 @@ export interface SystemInfo {
   uvrDir: string | null;
 }
 
-export type Family = "mdxNet" | "mdxC" | "vr" | "apollo";
+export type Family = "mdxNet" | "mdxC" | "vr" | "apollo" | "samAudio";
 
 export const FAMILY_LABELS: Record<Family, string> = {
   mdxNet: "MDX-Net",
   mdxC: "Roformer / SCNet / MDX-C",
   vr: "VR Arch",
   apollo: "Apollo",
+  samAudio: "SAM-Audio",
 };
 
 /** A model in the models dir (`scan_models`): every export of one UVR model file. */
@@ -50,10 +51,10 @@ export interface CatalogModel {
   hash: string;
   /** The export the engine loads; null = no runnable export (a VR model with only the deverb/denoise chain's window). */
   runPath: string | null;
-  /** Exports; `dimT`: MDX-C segment, VR window, Apollo chunk seconds, 0 for MDX-Net. */
+  /** Exports; `dimT`: MDX-C segment, VR window, Apollo chunk seconds, SAM-Audio precision bits, 0 for MDX-Net. */
   converted: { dir: string; bytes: number; dimT: number; modelType: string; stems: string[] }[];
   /** UVR's `ModelData.primary_stem` (MDX-Net: model data; MDX-C: target, first of two instruments, else "All Stems"; VR: parameters);
-   * null = no runnable export, or Apollo. */
+   * null = no runnable export, Apollo or SAM-Audio. */
   primaryStem: string | null;
   /** UVR's `mdx_model_stems`: an MDX-C model's target instrument, else its instruments; [] for other families. */
   mdxStems: string[];
@@ -116,11 +117,13 @@ export interface StartJob {
   overlap: number | null;
   /** MDX-C (Roformer, SCNet) overlap N. */
   mdxcOverlap: number;
-  /** A multi-stem MDX-C model's one stem (UVR's stem selector): that stem and "No <stem>"; null = every stem. */
+  /** A multi-stem MDX-C model's one stem (UVR's stem selector): that stem and "No <stem>"; null = every stem.
+   * The same for a SAM-Audio model's prompts. */
   mdxcStem: string | null;
   /** Apollo overlap 0–50 (UVR's default 2); the chunk size is the Apollo export's (`recipe.model`). */
   apolloOverlap: number;
   vr: VrOptions;
+  sam: SamOptions;
   denoise: boolean;
   invertSpec: boolean;
   stems: StemChoice;
@@ -210,9 +213,20 @@ export interface QueueSnapshot {
   running: boolean;
 }
 
-/** A multi-stem MDX-C model: UVR's stem selector applies (every stem, or one and its complement). */
+/** SAM-Audio settings (`sam_audio::SamOptions`). */
+export interface SamOptions {
+  /** Midpoint ODE steps (two model runs each); 16 is the model's own. */
+  steps: number;
+  chunkSeconds: number;
+  overlapSeconds: number;
+  seed: number;
+  /** Separate the mono downmix, as SAM-Audio itself does: half the work, mono stems. */
+  mono: boolean;
+}
+
+/** A multi-stem MDX-C model, or a SAM-Audio model: UVR's stem selector applies (every stem, or one and its complement). */
 export function isMultiStem(m: CatalogModel | undefined): boolean {
-  return m?.family === "mdxC" && m.outputs.length > 2;
+  return m?.family === "samAudio" || (m?.family === "mdxC" && m.outputs.length > 2);
 }
 
 /** "Vocals / Instrumental", or "5 stems: Kick, Snare, …". */
