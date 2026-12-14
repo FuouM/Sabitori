@@ -1,5 +1,6 @@
-"""MSST's BS-Roformer (`bs_roformer`, incl. PoPE attention) and BS-Conformer (`bs_conformer`) at the pinned MSST
-commit (`sabiconv.msst.MSST_COMMIT`, vendored as `models/bs_roformer/bs_roformer_msst.py` and `bs_conformer.py`).
+"""MSST's BS-Roformer (`bs_roformer`, incl. PoPE attention), BS-Conformer (`bs_conformer`) and Mel-Band Roformer
+(`mel_band_roformer`, incl. PoPE) at the pinned MSST commit (`sabiconv.msst.MSST_COMMIT`, vendored as
+`models/bs_roformer/bs_roformer_msst.py`, `bs_conformer.py` and `mel_band_roformer_msst.py`).
 
 The stages are the Roformer family's (`families/roformer.py`: embed, per layer a row-sliced time and freq stage,
 head; R6, R8, R9, R10); the Conformer blocks (macaron feed-forwards, attention, the depthwise Conv1d k31 + BatchNorm +
@@ -13,7 +14,8 @@ Rewrites on top of roformer.py's:
       (buffers of the converter's Attention modules) instead of per run from positions (Einsum, or Slice of the
       rotary cache, then Cos/Sin). Constant subgraphs inside R10's in-graph chunks are folded once per chunk:
       the PolarFormer export was 7.8 GB with them (a 505 MB WebGPU layer graph), 0.6 GB without.
-  Z1  `zero_dc`: the head zeroes the DC bin of every output spectrum, as MSST does before its iSTFT.
+  Z1  `zero_dc`: the head zeroes the DC bin of every output spectrum, as MSST does before its iSTFT (BS and Mel).
+Mel-Band: roformer.py's mel embed (freq_indices gather) and head (R2 mask averaging, no final norm).
 WebGPU layer graphs: the time attention scores at MSST's chunk (T 1723: 95 MB per band row) set the in-graph band
 chunk so every tensor stays within the EP's 128 MB buffer cache.
 """
@@ -29,7 +31,8 @@ from sabiconv.stages import Stage, compose_chain, export_stage
 
 from rotary_embedding_torch.rotary_embedding_torch import rotate_half
 
-from models.bs_roformer import attend_msst, bs_conformer, bs_roformer_msst  # vendor/msst @ MSST_COMMIT
+from models.bs_roformer import (attend_msst, bs_conformer, bs_roformer_msst,  # vendor/msst @ MSST_COMMIT
+                                mel_band_roformer_msst)
 
 from . import Plans
 from .roformer import (RoformerFreq, RoformerHead, RoformerTime, _attend_keys_first, compose_whole,  # noqa: F401
@@ -41,22 +44,32 @@ VERIFY_PLANS = False  # roformer.py: the whole-model graph's ORT CPU run needs m
 WEBGPU_TENSOR_MAX = 128 << 20  # the WebGPU EP's buffer cache limit
 FREQ_ROWS = 128  # frames per in-graph freq chunk of the WebGPU layer graphs (62 bands: tensors of a few 10 MB)
 STAGE_PASS_SCORES = 512 << 20  # attention scores per time-stage call in the stage pass (whole: 5.9 GB at T 1723)
+# DirectML pool of the unfused whole-model graph per byte of its live memory: the planner's 5x fell short on the
+# small Mel-Band Roformers at T 201 (on top of the runtime base and weights, measured: ep_53, dim 64, 83 MB live:
+# 5.46x; ep_38, dim 128, 89 MB live: 5.82x; MelBandRoformer.ckpt, dim 384, T 801, 490 MB live: 3.99x)
+WHOLE_POOL_FACTOR = 7
+# WebGPU pool of one layer graph's run (manifest `webgpuPoolFactor`): the planner's 3.5x fell short on
+# model_mel_band_roformer_experimental_ep_48 (n_fft 4096, T 401, 317 MB live per layer run: bound 2.31 GB, peak
+# 2.45 GB, ~3.95x); 4 would leave 18 MB of margin
+LAYER_WEBGPU_POOL_FACTOR = 5
 
 _keys_first = False  # P1 in the R9 layout, while `attention_keys_first` is active
-_attention_forward = bs_roformer_msst.Attention.forward
+# bs_roformer.py / mel_band_roformer.py Attention.forward (the same code, each module's own PoPE import)
+_attention_forwards = {c: c.forward for c in (bs_roformer_msst.Attention, mel_band_roformer_msst.Attention)}
 
 
 def _attention_row_chunks(self, x):
-    """bs_roformer.py Attention.forward on chunks of its batch rows (bands or frames, independent): the same
-    values to float rounding, less memory. With PoPE, flash_attn_with_pope's q/k (cos | sin, 128 wide) and v (64)
-    differ in width, so torch's CPU scaled_dot_product_attention takes its math kernel and holds the whole scores
-    (5.9 GB at T 1723, ~15-19 GB with the softmax copies): the converter's CPU torch reference runs it in chunks of
-    STAGE_PASS_SCORES."""
+    """bs_roformer.py / mel_band_roformer.py Attention.forward on chunks of its batch rows (bands or frames,
+    independent): the same values to float rounding, less memory. With PoPE, flash_attn_with_pope's q/k (cos | sin,
+    128 wide) and v (64) differ in width, so torch's CPU scaled_dot_product_attention takes its math kernel and holds
+    the whole scores (5.9 GB at T 1723, ~15-19 GB with the softmax copies): the converter's CPU torch reference runs it
+    in chunks of STAGE_PASS_SCORES."""
     n = x.shape[-2]
     rows = max(1, STAGE_PASS_SCORES // (self.heads * n * n * 4))
+    forward = _attention_forwards[type(self)]
     if self.pope_embed is None or torch.jit.is_tracing() or x.shape[0] <= rows:
-        return _attention_forward(self, x)
-    return torch.cat([_attention_forward(self, c) for c in x.split(rows)])
+        return forward(self, x)
+    return torch.cat([forward(self, c) for c in x.split(rows)])
 
 
 def _rotation_tables(attn, n, device):
@@ -116,7 +129,7 @@ def _attention_export(self, x):
 @contextlib.contextmanager
 def rewrites():
     """P1 and P2 while tracing and exporting."""
-    classes = (bs_roformer_msst.Attention, bs_conformer.Attention)
+    classes = (bs_roformer_msst.Attention, bs_conformer.Attention, mel_band_roformer_msst.Attention)
     saved = [c.forward for c in classes]
     for c in classes:
         c.forward = _attention_export
@@ -140,13 +153,15 @@ def attention_keys_first():
 
 
 def build_msst(info):
-    """utils/settings.py get_model_from_config: BSRoformer / BSConformer(**config.model). `sage_attention` left
+    """utils/settings.py get_model_from_config: BSRoformer / BSConformer / MelBandRoformer(**config.model). `sage_attention` left
     MSST before the pinned commit; `false` (the plain Attend path that remains) is dropped, as the golden does."""
     kwargs = dict(info.cfg.model)
     if kwargs.pop("sage_attention", False):
         raise SystemExit(f"{info.name}: sage_attention is true; MSST {info.model_type} no longer has it")
-    cls = {"bs_roformer": bs_roformer_msst.BSRoformer, "bs_conformer": bs_conformer.BSConformer}[info.model_type]
-    bs_roformer_msst.Attention.forward = _attention_row_chunks  # memory only, for the CPU torch reference
+    cls = {"bs_roformer": bs_roformer_msst.BSRoformer, "bs_conformer": bs_conformer.BSConformer,
+           "mel_band_roformer": mel_band_roformer_msst.MelBandRoformer}[info.model_type]
+    for c in _attention_forwards:
+        c.forward = _attention_row_chunks  # memory only, for the CPU torch reference
     # Attend prints its CUDA kernel choice; the converter's stdout is its JSON report
     with contextlib.redirect_stdout(sys.stderr):
         return cls(**kwargs)
@@ -167,8 +182,9 @@ class ChunkedTime(RoformerTime):
 
 
 class MsstHead(RoformerHead):
-    """roformer.py's head (BS: final norm, mask estimators, complex multiply) plus Z1: `stft_repr[:, 0] = 0.`
-    (bs_roformer.py / bs_conformer.py forward, `zero_dc`) on spec_out [1, N, S, F, T, 2]."""
+    """roformer.py's head (BS: final norm, mask estimators, complex multiply; Mel: mask averaging) plus Z1:
+    `stft_repr[:, 0] = 0.` (bs_roformer.py / bs_conformer.py / mel_band_roformer.py forward, `zero_dc`) on
+    spec_out [1, N, S, F, T, 2]."""
 
     def forward(self, x, spec):
         out = super().forward(x, spec)
@@ -181,26 +197,27 @@ def build_stages(info, model, audio, spec):
     frames = spec.shape[3]
     heads = next(m.heads for m in model.modules() if hasattr(m, "to_gates"))
     rows = max(1, STAGE_PASS_SCORES // (heads * frames * frames * 4))
-    stages = roformer_stages(model, False, len(model.band_split.to_features), frames)
+    mel = info.model_type == "mel_band_roformer"
+    stages = roformer_stages(model, mel, len(model.band_split.to_features), frames)
     for st in stages:
         if isinstance(st.module, RoformerTime):
             st.module = ChunkedTime(model, int(st.file[len("stage_time"):-len(".onnx")]), rows)
-    stages[-1].module = MsstHead(model, False)
+    stages[-1].module = MsstHead(model, mel)
     return stages
 
 
 def variants(tmp_dir, stages, trace_args, shapes):
-    """R9 time-stage graphs (DirectML). With PoPE the freq stages run unfused on DirectML (`directml_unfused`):
-    fused, DirectML hangs the GPU on them (device hung, driver TDR; keys-first scores hang too), unfused they run
-    in ~1.5 ms at 8 rows. The R10 plans: the whole model on DirectML (compose_whole, from the DirectML variants,
-    unfused), one graph per layer on WebGPU with in-graph band chunks small enough for the time attention scores."""
-    pope = any(getattr(m, "pope_embed", None) is not None for m in stages[0].module.m.modules())
+    """R9 time-stage graphs (DirectML). The freq stages run unfused on DirectML (`directml_unfused`): fused, DirectML
+    hangs the GPU on them (device hung, driver TDR; PoPE, keys-first PoPE scores and MelBandRoformer.ckpt's rotary
+    stage_freq00 at 8 rows all hung), unfused they run in ~1.5 ms at 8 rows. The R10
+    plans: the whole model on DirectML (compose_whole, from the DirectML variants, unfused), one graph per layer on
+    WebGPU with in-graph band chunks small enough for the time attention scores."""
     for st, args in zip(stages, trace_args):
         if isinstance(st.module, RoformerTime):
             st.directml_file = st.file.replace(".onnx", ".directml.onnx")
             with attention_keys_first():
                 export_stage(tmp_dir, st.module, args, st.directml_file, st.inputs, st.outputs, st.rows)
-        elif pope and isinstance(st.module, RoformerFreq):
+        elif isinstance(st.module, RoformerFreq):
             st.directml_unfused = True
     heads = next(m.heads for m in stages[0].module.m.modules() if hasattr(m, "to_gates"))
     frames = shapes["x0"][1]
@@ -214,8 +231,10 @@ def variants(tmp_dir, stages, trace_args, shapes):
                           None, time_stage.inputs, st.outputs)
             compose_chain(tmp_dir, [time_stage, st], [time_stage.file, st.file], shapes, time_rows, FREQ_ROWS,
                           layer.file, layer.inputs, layer.outputs)
+            layer.webgpu_pool_factor = LAYER_WEBGPU_POOL_FACTOR
             layers.append(layer)
         else:
             layers.append(st)
     whole = Stage("model.directml.onnx", None, ["spec"], ["spec_out"])
-    return Plans([(["directml"], False, [whole]), (["webgpu"], True, layers)], whole=whole)
+    return Plans([(["directml"], False, [whole]), (["webgpu"], True, layers)], pool_factor=WHOLE_POOL_FACTOR,
+                 whole=whole)

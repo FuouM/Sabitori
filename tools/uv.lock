@@ -285,6 +285,18 @@ wheels = [
 ]
 
 [[package]]
+name = "julius"
+version = "0.2.8"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "torch" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/1d/c6/5c2aea2b11ead1680bb5b17c996def31f8ccade471cada37cdb93855e06f/julius-0.2.8.tar.gz", hash = "sha256:d691e651200930affea4f6c849c26e95fec846087281ae3d1a7757eac90253d5", size = 48081, upload-time = "2026-06-03T16:05:34.52Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/86/43/efdb0bcb07c47826fa55857cec0deb743f74cd83b6ba5ec9e413505a72e6/julius-0.2.8-py3-none-any.whl", hash = "sha256:6891235cbc355e629d839f87489bff8ca46e57a0e7cc35abb909c7a2aa538c25", size = 21819, upload-time = "2026-06-03T16:05:33.443Z" },
+]
+
+[[package]]
 name = "lazy-loader"
 version = "0.6"
 source = { registry = "https://pypi.org/simple" }
@@ -662,6 +674,21 @@ wheels = [
 ]
 
 [[package]]
+name = "openunmix"
+version = "1.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "torch" },
+    { name = "torchaudio" },
+    { name = "tqdm" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/42/ef/4ad54e3ecb1e89f7f7bdb4c7b751e43754e892d3c32a8550e5d0882565df/openunmix-1.3.0.tar.gz", hash = "sha256:cc9245ce728700f5d0b72c67f01be4162777e617cdc47f9b035963afac180fc8", size = 45889, upload-time = "2024-04-16T11:10:47.121Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/43/37/320afd9458abb186f09a5183f36e48829df7151821bf887f272a63b2584d/openunmix-1.3.0-py3-none-any.whl", hash = "sha256:e893ae22c5b8001a6107022499c2587b70d5c2e4777cc7c9ed6272b68a69534e", size = 40047, upload-time = "2024-04-16T11:10:45.107Z" },
+]
+
+[[package]]
 name = "packaging"
 version = "26.3"
 source = { registry = "https://pypi.org/simple" }
@@ -862,12 +889,14 @@ dependencies = [
     { name = "beartype" },
     { name = "einops" },
     { name = "huggingface-hub" },
+    { name = "julius" },
     { name = "librosa" },
     { name = "ml-collections" },
     { name = "numpy" },
     { name = "omegaconf" },
     { name = "onnx" },
     { name = "onnxruntime-directml" },
+    { name = "openunmix" },
     { name = "packaging" },
     { name = "pope-pytorch" },
     { name = "pyrubberband" },
@@ -895,12 +924,14 @@ requires-dist = [
     { name = "beartype", specifier = ">=0.18" },
     { name = "einops", specifier = ">=0.8" },
     { name = "huggingface-hub", specifier = ">=0.34" },
+    { name = "julius", specifier = ">=0.2.3" },
     { name = "librosa", specifier = ">=0.10" },
     { name = "ml-collections", specifier = ">=0.1" },
     { name = "numpy", specifier = ">=1.26,<2.3" },
     { name = "omegaconf", specifier = ">=2.3" },
     { name = "onnx", specifier = ">=1.17" },
     { name = "onnxruntime-directml", specifier = ">=1.20" },
+    { name = "openunmix", specifier = ">=1.2" },
     { name = "packaging", specifier = ">=23" },
     { name = "pope-pytorch", specifier = ">=0.2.2" },
     { name = "pyrubberband", specifier = ">=0.3" },

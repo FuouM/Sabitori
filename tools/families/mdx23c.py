@@ -1,5 +1,6 @@
-"""MDX23C (ultimatevocalremovergui@9ffd8f2ec6 lib_v5/tfc_tdf_v3) as one stage: convolutions over the whole
-(time, frequency) plane do not slice into rows. Every conv's Cin is a multiple of 4 (R11 not needed)."""
+"""MDX23C (ultimatevocalremovergui@9ffd8f2ec6 lib_v5/tfc_tdf_v3; MSST model_type 'mdx23c': the vendored MSST
+models/mdx23c_tfc_tdf_v3.py, the same modules) as one stage: convolutions over the whole (time, frequency) plane do
+not slice into rows. Every conv's Cin is a multiple of 4 (R11 not needed)."""
 
 import contextlib
 
@@ -16,6 +17,13 @@ CPU_STAGE_PASS = False
 VERIFY_PLANS = False  # no coarse plans
 
 rewrites = contextlib.nullcontext
+
+
+def build_msst(info):
+    """utils/settings.py get_model_from_config, model_type 'mdx23c': TFC_TDF_net(config)."""
+    from models.mdx23c_tfc_tdf_v3 import TFC_TDF_net  # vendor/msst @ MSST_COMMIT
+
+    return TFC_TDF_net(info.cfg)
 
 
 class Mdx23cCore(nn.Module):

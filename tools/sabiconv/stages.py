@@ -35,20 +35,26 @@ class Stage:
         # DirectML runs this stage unfused (manifest `directmlUnfused`): fused, PolarFormer's and BS-Mamba2's freq
         # transformers hang the GPU
         self.directml_unfused = False
+        # a measured WebGPU pool factor for this stage's run (manifest `webgpuPoolFactor`), when the planner's 3.5x
+        # is too low
+        self.webgpu_pool_factor = None
 
 
 def live_after(chain, i):
-    """Tensor names a stage after stage i of `chain` reads, plus the final output and the spectrogram."""
-    return {n for st in chain[i + 1 :] for n in st.inputs} | {"spec", "spec_out"}
+    """Tensor names a stage after stage i of `chain` reads, plus the model's inputs and outputs: the spectrogram in
+    and out, and the Demucs hybrids' waveform in and out (`mix`, `wave_out`)."""
+    return {n for st in chain[i + 1 :] for n in st.inputs} | {"spec", "spec_out", "mix", "wave_out"}
 
 
-def trace_pass(stages, spec, device):
-    """Each stage's trace inputs: the activations before it, from the stages' torch forward on `device`; sliced
-    stages are traced on TRACE_ROWS rows of them (tracing runs the forward on CPU: at full height the exports took
-    minutes). Returns (trace args per stage, full shape of every chain tensor)."""
+def trace_pass(stages, feeds, device):
+    """Each stage's trace inputs: the activations before it (from `feeds`, {name: tensor}: the model's inputs), from
+    the stages' torch forward on `device`; sliced stages are traced on TRACE_ROWS rows of them (tracing runs the
+    forward on CPU: at full height the exports took minutes). Returns (trace args per stage, full shape of every
+    chain tensor)."""
     for st in stages:
         st.module.to(device)
-    env, shapes, trace_args = {"spec": spec.to(device)}, {"spec": list(spec.shape)}, []
+    env = {n: v.to(device) for n, v in feeds.items()}
+    shapes, trace_args = {n: list(v.shape) for n, v in feeds.items()}, []
     for i, st in enumerate(stages):
         full = [env[n] for n in st.inputs]
         small = [v.narrow(st.rows[1][n], 0, min(TRACE_ROWS, st.rows[0])) for n, v in zip(st.inputs, full)] if st.rows else full

@@ -268,6 +268,8 @@ pub struct Separated {
     /// Write only the left channel: Apollo restores a mono input to a mono file (UVR runs it as one channel;
     /// the duplicated channels Sabitori runs are independent rows of the network, so both equal that channel).
     mono: bool,
+    /// Sample rate of every output: the models' ([`ModelInfo::rate`]).
+    rate: u32,
     audio_seconds: f64,
     timings: Timings,
     started: Instant,
@@ -286,7 +288,7 @@ impl Separated {
             }
             events(Event::Writing { path: f.path.clone() });
         }
-        let mono = self.mono;
+        let (mono, rate) = (self.mono, self.rate);
         let files: Vec<StemFile> = std::thread::scope(|s| {
             let handles: Vec<_> = self
                 .outputs
@@ -294,9 +296,9 @@ impl Separated {
                 .map(|(f, audio)| {
                     s.spawn(move || {
                         if mono {
-                            encode::write_mono(&f.path, &audio.l, MODEL_RATE, format).map(|()| f)
+                            encode::write_mono(&f.path, &audio.l, rate, format).map(|()| f)
                         } else {
-                            encode::write(&f.path, &audio, MODEL_RATE, format).map(|()| f)
+                            encode::write(&f.path, &audio, rate, format).map(|()| f)
                         }
                     })
                 })
@@ -543,8 +545,9 @@ impl Separator {
         let mono = decoded.channels.len() == 1;
         let (native, rate) = audio::to_stereo(decoded)?;
         let audio_seconds = native.len() as f64 / rate as f64;
-        let mix = if rate == MODEL_RATE { native.clone() } else { audio::resample(&native, rate, MODEL_RATE)? };
-        let src = Source { mix, native: Some((native, rate)) };
+        let model_rate = recipe_rate(&job.recipe)?;
+        let mix = if rate == model_rate { native.clone() } else { audio::resample(&native, rate, model_rate)? };
+        let src = Source { mix, rate: model_rate, native: Some((native, rate)) };
         drop(decode);
         run.timings.decode = started.elapsed().as_secs_f64();
         run.checkpoint()?;
@@ -559,6 +562,7 @@ impl Separator {
             base: run.base.clone(),
             outputs: std::mem::take(&mut run.outputs),
             mono: restoring && mono,
+            rate: model_rate,
             audio_seconds,
             timings: std::mem::take(&mut run.timings),
             started,
@@ -628,7 +632,7 @@ impl Separator {
             return Ok(());
         }
         let inst = get(INSTRUMENTAL);
-        self.vocal_split(run, vs, &split_info, vocals, inst, inst_only, save_vocal_only)
+        self.vocal_split(run, vs, &split_info, vocals, src.rate, inst, inst_only, save_vocal_only)
     }
 
     /// `process_chain_model` and the splitter's `write_audio`: the vocals
@@ -641,6 +645,7 @@ impl Separator {
         vs: &recipe::VocalSplit,
         info: &ModelInfo,
         vocals: &Stereo,
+        src_rate: u32,
         inst: Option<&Stereo>,
         inst_only: bool,
         save_vocal_only: bool,
@@ -661,7 +666,7 @@ impl Separator {
             (true, false) | (false, true) => LEAD,
         };
         let secondary = if primary == LEAD { BACKING } else { LEAD };
-        let src = Source { mix: vocal_source, native: None };
+        let src = Source { mix: vocal_source, rate: src_rate, native: None };
         let outs = self.model_stems(run, info, &src, Role::Split { primary, secondary }, StepRole::VocalSplit)?;
         let save_inst = vs.save_inst && inst.is_some();
         let rebalanced = rate > 0.0;
@@ -1034,6 +1039,16 @@ impl Separator {
             }
         };
         let (_, model) = self.model.as_mut().expect("loaded above");
+        let rate = match model {
+            Loaded::Mdxc(m) => m.manifest.sample_rate,
+            Loaded::Mdx(_) | Loaded::Vr(_) | Loaded::Apollo(_) => MODEL_RATE,
+        };
+        ensure!(
+            rate == src.rate,
+            "{} runs at {rate} Hz, but this job's audio is at {} Hz (the main models' rate); models of different sample rates cannot be combined",
+            path.display(),
+            src.rate
+        );
         (run.events)(Event::Step { input: run.input.to_owned(), model: path.to_owned(), role });
         let total = match model {
             Loaded::Mdx(m) => m.runs(src.mix.len(), &mdx_opts),
@@ -1162,11 +1177,30 @@ impl<'a> FileRun<'a> {
     }
 }
 
-/// The input of a model step: the mix at 44.1 kHz, and for a file the audio
-/// at its own rate (VR loads each band from the file at the band's rate).
+/// The input of a model step: the mix at the models' rate (`rate`), and for a
+/// file the audio at its own rate (VR loads each band from the file at the
+/// band's rate).
 struct Source {
     mix: Stereo,
+    rate: u32,
     native: Option<(Stereo, u32)>,
+}
+
+/// The rate every model of `recipe` runs at (MDX-C: the manifest's `sampleRate`, else 44.1 kHz): the job's
+/// audio is resampled to it once and its outputs are written at it.
+fn recipe_rate(recipe: &Recipe) -> Result<u32> {
+    let mut rates = recipe.models().iter().map(|m| ModelInfo::read(m).map(|i| (i.rate, m)));
+    let (rate, first) = rates.next().context("the recipe has no model")??;
+    for r in rates {
+        let (other, model) = r?;
+        ensure!(
+            other == rate,
+            "{} runs at {rate} Hz and {} at {other} Hz; models of different sample rates cannot be ensembled",
+            first.display(),
+            model.display()
+        );
+    }
+    Ok(rate)
 }
 
 /// A model's output before UVR's stem logic.
@@ -1393,6 +1427,8 @@ struct ModelInfo {
     mdxc: Option<(Vec<String>, Option<String>)>,
     /// `check_if_karaokee_model`, from the manifest's `uvrData`.
     flags: ModelFlags,
+    /// Sample rate the model runs at: an MDX-C manifest's `sampleRate`, else 44.1 kHz.
+    rate: u32,
 }
 
 /// UVR model data flags the vocal splitter reads.
@@ -1438,6 +1474,7 @@ impl ModelInfo {
                     primary: p.params()?.primary_stem,
                     mdxc: None,
                     flags: mdx_flags(&p.uvr_data),
+                    rate: MODEL_RATE,
                 }
             }
             Kind::Mdxc => {
@@ -1461,12 +1498,21 @@ impl ModelInfo {
                     primary,
                     mdxc: Some((m.instruments, m.target_instrument)),
                     flags,
+                    rate: m.sample_rate,
                 }
             }
             Kind::Vr => {
                 let m = vr::Manifest::read(path)?;
                 let flags = ModelFlags::from_uvr(&m.uvr_data);
-                Self { path: path.to_owned(), kind, basename: stem_of(&m.source.file), primary: m.primary_stem, mdxc: None, flags }
+                Self {
+                    path: path.to_owned(),
+                    kind,
+                    basename: stem_of(&m.source.file),
+                    primary: m.primary_stem,
+                    mdxc: None,
+                    flags,
+                    rate: MODEL_RATE,
+                }
             }
             Kind::Apollo => Self {
                 path: path.to_owned(),
@@ -1475,6 +1521,7 @@ impl ModelInfo {
                 primary: apollo::STEM.to_owned(),
                 mdxc: None,
                 flags: ModelFlags::default(),
+                rate: MODEL_RATE,
             },
         })
     }
@@ -1618,6 +1665,7 @@ mod tests {
             primary: "All Stems".into(),
             mdxc: Some((vec!["Bass".into(), "Drums".into(), "Other".into(), "Vocals".into()], None)),
             flags: ModelFlags::default(),
+            rate: MODEL_RATE,
         };
         let dict = ["Bass", "Drums", "Other", "Vocals"].iter().enumerate().map(|(i, n)| (n.to_string(), s(&[i as f32]))).collect();
         let pair = |p: String, ps: Stereo, sn: String, ss: Stereo, _first: bool| {
@@ -1665,6 +1713,7 @@ mod tests {
             primary: ALL_STEMS.into(),
             mdxc: Some((names.iter().map(|n| n.to_string()).collect(), None)),
             flags: ModelFlags::default(),
+            rate: MODEL_RATE,
         };
         let dict = || names.iter().enumerate().map(|(i, n)| (n.to_string(), s(&[i as f32 + 1.0]))).collect();
         let pair = |p: String, ps: Stereo, sn: String, ss: Stereo, _first: bool| {

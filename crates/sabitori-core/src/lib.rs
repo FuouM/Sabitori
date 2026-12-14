@@ -16,6 +16,7 @@ pub mod samplerate;
 pub mod separate;
 pub mod stages;
 pub mod stft;
+pub mod subband;
 #[cfg(test)]
 mod test_http;
 pub mod update;

@@ -86,6 +86,9 @@ pub struct Part<'a> {
     pub memory: StageMemory,
     /// Weight bytes.
     pub weights: u64,
+    /// A measured WebGPU pool factor for this stage's own run, replacing
+    /// [`pool_factor`]'s 3.5x in [`webgpu_pool`] (`ManifestStage::webgpu_pool_factor`).
+    pub webgpu_pool_factor: Option<u64>,
 }
 
 /// One way to run a model: its stages and how their pools behave.
@@ -191,7 +194,8 @@ fn fit_parts(c: &Candidate, backend: Backend, budget: u64) -> Result<(Vec<Option
                 }
             });
         }
-        let estimate = fixed + webgpu_pool(&parts, &rows, factor);
+        let stage_factors: Vec<_> = c.parts.iter().map(|p| p.webgpu_pool_factor.map_or(pool, |f| Factor::new(f, 1))).collect();
+        let estimate = fixed + webgpu_pool(&parts, &rows, &stage_factors);
         if estimate <= budget {
             return Ok((rows, estimate));
         }
@@ -240,17 +244,26 @@ fn fit_session_pools(parts: &[(Option<usize>, StageMemory)], pool: u64) -> std::
 }
 
 /// WebGPU's buffer cache over a model's stage runs: the largest run scaled by
-/// the pool factor, plus every other distinct stage profile's run once (its
-/// tensor sizes keep their own cached buffers). SCNet's encoder, two
-/// dual-path shapes and decoder peaked at 3.61 GiB, 2.7 GB of it pool, for a
-/// largest run of 0.70 GB and 1.28 GB in the other profiles: pool bound 3.3 GB.
-fn webgpu_pool(parts: &[(Option<usize>, StageMemory)], rows: &[Option<usize>], factor: impl Fn(u64) -> u64) -> u64 {
-    let mut profiles: Vec<(u64, u64, u64)> =
-        parts.iter().zip(rows).map(|((_, mem), r)| (mem.at(r.unwrap_or(0)), mem.per_row, mem.fixed)).collect();
+/// its pool factor (`factors`, per stage: the backend's 3.5x or the stage's
+/// measured one; the run whose scaled pool is largest), plus every other
+/// distinct stage profile's run once (its tensor sizes keep their own cached
+/// buffers). SCNet's encoder, two dual-path shapes and decoder peaked at
+/// 3.61 GiB, 2.7 GB of it pool, for a largest run of 0.70 GB and 1.28 GB in
+/// the other profiles: pool bound 3.3 GB.
+fn webgpu_pool(parts: &[(Option<usize>, StageMemory)], rows: &[Option<usize>], factors: &[Factor]) -> u64 {
+    let mut profiles: Vec<(u64, u64, u64, u64)> = parts
+        .iter()
+        .zip(rows)
+        .zip(factors)
+        .map(|(((_, mem), r), f)| {
+            let run = mem.at(r.unwrap_or(0));
+            (f.apply(run), run, mem.per_row, mem.fixed)
+        })
+        .collect();
     profiles.sort_unstable();
     profiles.dedup();
     let largest = profiles.pop().map_or(0, |p| p.0);
-    factor(largest) + profiles.iter().map(|p| p.0).sum::<u64>()
+    largest + profiles.iter().map(|p| p.1).sum::<u64>()
 }
 
 /// One stage as the runner sees it.
@@ -720,7 +733,34 @@ mod tests {
     }
 
     fn part(fixed_mb: u64, per_row_mb: u64, rows: Option<usize>, weights_mb: u64) -> Part<'static> {
-        Part { graph: "s.onnx", rows, memory: mem(fixed_mb, per_row_mb), weights: weights_mb * MB }
+        Part { graph: "s.onnx", rows, memory: mem(fixed_mb, per_row_mb), weights: weights_mb * MB, webgpu_pool_factor: None }
+    }
+
+    /// A stage's measured WebGPU factor replaces 3.5x for its own run: HTDemucs' decoder (258 MB live) held
+    /// 5.7x in a guarded probe; with 7x the bound covers it, without it the bound falls short.
+    #[test]
+    fn webgpu_stage_factor_replaces_the_default() {
+        let parts = |decoder: Option<u64>| {
+            let mut p = vec![part(281, 0, None, 21), part(157, 0, None, 25), part(105, 0, None, 25)];
+            p.push(Part { webgpu_pool_factor: decoder, ..part(258, 0, None, 29) });
+            candidate(p)
+        };
+        let budget = 8 << 30;
+        let base = plan::base_memory(Backend::Webgpu) + 100 * MB;
+        let default = fit(&[parts(None)], Backend::Webgpu, budget).unwrap().estimate;
+        // 3.5 x the encoder's 281 MB (the largest run) + the other three runs once
+        assert_eq!(default, base + 281 * MB * 7 / 2 + (157 + 105 + 258) * MB);
+        let measured = fit(&[parts(Some(7))], Backend::Webgpu, budget).unwrap().estimate;
+        // 7 x the decoder's 258 MB now scales the largest pool; the encoder counts once
+        assert_eq!(measured, base + 258 * MB * 7 + (281 + 157 + 105) * MB);
+        // the measured single-stage peak (base, weights and 5.7 x live) fits under it, not under the default
+        let peak = plan::base_memory(Backend::Webgpu) + 29 * MB + 258 * MB * 57 / 10;
+        assert!(measured >= peak && default + 300 * MB < measured);
+        // DirectML ignores it
+        assert_eq!(
+            fit(&[parts(Some(7))], Backend::Directml, budget).unwrap().estimate,
+            fit(&[parts(None)], Backend::Directml, budget).unwrap().estimate
+        );
     }
 
     fn candidate(parts: Vec<Part<'static>>) -> Candidate<'static> {

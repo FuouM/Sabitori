@@ -35,15 +35,15 @@ def synthetic_mix(n):
     return mix.astype(np.float32)
 
 
-def verify_chunk(path, uvr, chunk):
-    """`chunk` samples of `path` (resampled to 44.1 kHz as UVR loads it, from VERIFY_OFFSET_S on or earlier),
-    stereo float32; the synthetic mix without a file."""
+def verify_chunk(path, uvr, chunk, sr=SAMPLE_RATE):
+    """`chunk` samples of `path` (resampled to `sr` as UVR loads it, from VERIFY_OFFSET_S on or earlier), stereo
+    float32; the synthetic mix without a file."""
     if path is None:
         return synthetic_mix(chunk)
-    mix = resampy022.load(path, uvr)
+    mix = resampy022.load(path, uvr, sr)
     if mix.shape[0] == 1:
         mix = np.concatenate([mix, mix])
-    start = max(0, min(VERIFY_OFFSET_S * SAMPLE_RATE, mix.shape[1] - chunk))
+    start = max(0, min(VERIFY_OFFSET_S * sr, mix.shape[1] - chunk))
     part = mix[:, start : start + chunk]
     if part.shape[1] < chunk:
         part = np.pad(part, ((0, 0), (0, chunk - part.shape[1])))
@@ -78,11 +78,12 @@ def sdr_db(ref, est):
     return float(10 * np.log10(np.sum(ref**2) / max(err, 1e-30)))
 
 
-def run_chain(tmp_dir, chain, spec, threads, keep=None, phases=None):
-    """ORT CPU run of a stage chain from `spec`. Row-sliced stages run in 7-8 slices (the last one shorter), as
-    the runtime runs them. `keep`: {tensor: (axis, rows) or None}, copies of chain tensors (first `rows` along
-    `axis`, or whole). Returns (spec_out, kept tensors, seconds)."""
-    env, kept = {"spec": spec}, {}
+def run_chain(tmp_dir, chain, feeds, threads, keep=None, phases=None):
+    """ORT CPU run of a stage chain from `feeds` ({name: array}: the model's inputs). Row-sliced stages run in 7-8
+    slices (the last one shorter), as the runtime runs them. `keep`: {tensor: (axis, rows) or None}, copies of chain
+    tensors (first `rows` along `axis`, or whole). Returns ({output: array} of the last stage, kept tensors,
+    seconds)."""
+    env, kept = dict(feeds), {}
     keep = keep or {}
     t0 = time.perf_counter()
     for i, st in enumerate(chain):
@@ -103,7 +104,7 @@ def run_chain(tmp_dir, chain, spec, threads, keep=None, phases=None):
                 kept[n] = env[n].copy() if cut is None else np.ascontiguousarray(env[n].take(range(cut[1]), axis=cut[0]))
         del sess, outs, feeds
         env = {k: v for k, v in env.items() if k in live_after(chain, i)}
-    return env["spec_out"], kept, time.perf_counter() - t0
+    return {n: env[n] for n in chain[-1].outputs}, kept, time.perf_counter() - t0
 
 
 def check_sdr(checks, result, tmp_dir, what="SDR"):

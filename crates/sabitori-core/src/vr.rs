@@ -210,7 +210,7 @@ impl VrModel {
         let (graph, memory, weights) = manifest.for_backend(cfg.backend);
         // The batch is the user's speed knob: no WebGPU cache cap on it.
         let candidate = Candidate {
-            parts: vec![Part { graph: &manifest.onnx, rows: Some(batch), memory, weights }],
+            parts: vec![Part { graph: &manifest.onnx, rows: Some(batch), memory, weights, webgpu_pool_factor: None }],
             dml_fused: true,
             pool_factor: None,
             cache_slices: false,

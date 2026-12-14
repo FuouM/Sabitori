@@ -152,6 +152,12 @@ def rewrites():
         scnet_mod.FusionLayer.forward = saved
 
 
+def build_msst(info):
+    """utils/settings.py get_model_from_config, model_type 'scnet': SCNet(**config.model). The vendored scnet.py and
+    separation.py (7c4d8f908b) equal MSST's at sabiconv.msst.MSST_COMMIT."""
+    return scnet_mod.SCNet(**info.cfg.model)
+
+
 def build_stages(info, model, audio, spec):
     return scnet_stages(model, spec)
 

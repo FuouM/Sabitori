@@ -30,8 +30,10 @@ from sabiconv.stages import Stage
 class Plans:
     """`plans`: (backends, DirectML graph fusion, stage chain) per coarse plan (manifest `plans`). `pool_factor`: a
     measured DirectML/CPU pool factor (manifest `poolFactor`), when the planner's 3x is too low. `whole`: a coarse
-    stage `compose_whole` writes after the stage memory is measured."""
+    stage `compose_whole` writes after the stage memory is measured. `stages_pool_factor`: a measured DirectML/CPU
+    pool factor for the stage list itself (manifest `stagesPoolFactor`)."""
 
     plans: list = field(default_factory=list)
     pool_factor: int | None = None
     whole: Stage | None = None
+    stages_pool_factor: int | None = None

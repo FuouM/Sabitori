@@ -1,6 +1,7 @@
 """Publish the converted models in the models dir to the Hugging Face model repo FuouM/Sabitori_UVR.
 
-    publish_hf.py [--models-dir DIR] [--cli EXE] [--stage DIR] [--dry-run] [--upload]
+    publish_hf.py [--models-dir DIR] [--cli EXE] [--stage DIR] [--dry-run] [--upload] [--only-published]
+                  [--remove DIR ...]
 
 Every export folder of the models dir (`<name>-t<dimT>` MDX-C, `<name>-w<window>` VR, `<name>-c<chunk>` Apollo,
 `<name>-mdx` MDX-Net; `.partial` folders and `.ortcache` are skipped) becomes `models/<dir>/` of the repo, listed in
@@ -12,8 +13,13 @@ manifest is in an old format, lacks `uvrData`, or its source file has no `models
     --stage DIR   builds the repo layout in DIR (files hard-linked from the models dir when on the same volume, else
                   copied); stale exports in DIR are removed
     --dry-run     prints what an upload would change against the remote `index.json` (when reachable)
-    --upload      stages, then pushes DIR in one commit (token: `HF_TOKEN` or the `huggingface-cli login` cache);
-                  remote files under `models/` that are no longer staged are deleted (model removal)
+    --upload      stages, then pushes DIR in one commit (token: `HF_TOKEN` or the `huggingface-cli login` cache)
+    --only-published  leaves out local exports the hub does not have yet (update the published ones only)
+    --remove DIR  deletes that export from the hub (model removal)
+
+Exports on the hub that are not in the models dir stay published as they are (their index entries are carried
+over, their files untouched), so the models dir need not keep a copy of everything published. Only `--remove`
+deletes an export from the hub; an export's files that a new version no longer has are deleted with it.
 """
 
 import argparse
@@ -147,12 +153,13 @@ def read_export(path, credits, cli):
     return (family, src["file"]), model, export, m
 
 
-def build_index(models_dir, credits, cli):
-    """The repo's `index.json` and each export's manifest (by folder), or exits listing every refused export."""
+def build_index(models_dir, credits, cli, only=None):
+    """The repo's `index.json` and each export's manifest (by folder), or exits listing every refused export;
+    `only`: the export folders to take (None: all)."""
     models, manifests, refused = {}, {}, []
     for name in sorted(os.listdir(models_dir)):
         path = os.path.join(models_dir, name)
-        if not os.path.isdir(path) or name.endswith(".partial") or name in SKIP:
+        if not os.path.isdir(path) or name.endswith(".partial") or name in SKIP or (only is not None and name not in only):
             continue
         log(f"hashing {name}")
         try:
@@ -257,12 +264,13 @@ def readme(index, manifests, credits):
 # ---------------------------------------------------------------- stage, compare, upload
 
 
-def stage(stage_dir, models_dir, index, card):
-    """The repo layout in `stage_dir`; exports and files no longer in the index are removed."""
+def stage(stage_dir, models_dir, index, card, local):
+    """The repo layout in `stage_dir`: the exports of `local` (folders in the models dir) and the index; other
+    exports and files are removed from it (exports carried over from the hub are not staged)."""
     root = os.path.join(stage_dir, "models")
     os.makedirs(root, exist_ok=True)
     same_volume = os.stat(models_dir).st_dev == os.stat(stage_dir).st_dev
-    keep = {e["dir"]: {f["path"] for f in e["files"]} for m in index["models"] for e in m["exports"]}
+    keep = {e["dir"]: {f["path"] for f in e["files"]} for m in index["models"] for e in m["exports"] if e["dir"] in local}
     for name in os.listdir(root):
         if name not in keep:
             log(f"stage: removing {name}")
@@ -296,6 +304,47 @@ def _same_copy(src, dst):
     return a.st_size == b.st_size and a.st_mtime_ns == b.st_mtime_ns
 
 
+def merge_remote(index, manifests, remote, remove):
+    """Adds the hub's exports that are not in `index` (the models dir's) and not named in `remove` to `index`, as
+    the hub lists them, and their manifests (fetched) to `manifests`; returns their dirs."""
+    local = {e["dir"] for m in index["models"] for e in m["exports"]}
+    by_key = {(m["family"], m["source"]["file"]): m for m in index["models"]}
+    carried = []
+    for rm in remote["models"]:
+        for e in rm["exports"]:
+            if e["dir"] in local or e["dir"] in remove:
+                continue
+            entry = by_key.get((rm["family"], rm["source"]["file"]))
+            if entry is None:
+                entry = by_key[(rm["family"], rm["source"]["file"])] = {**rm, "exports": []}
+                index["models"].append(entry)
+            entry["exports"].append(e)
+            manifests[e["dir"]] = remote_json(f"models/{e['dir']}/manifest.json")
+            carried.append(e["dir"])
+    index["models"].sort(key=lambda e: (FAMILIES.index(e["family"]), e["name"].lower()))
+    for m in index["models"]:
+        m["exports"].sort(key=lambda x: x["variant"])
+    return carried
+
+
+def remote_json(path):
+    with urllib.request.urlopen(f"{os.environ.get('SABITORI_HUB_URL', HUB_URL)}/{path}", timeout=30) as r:
+        return json.load(r)
+
+
+def delete_patterns(index, remote):
+    """Hub paths to delete: exports the index no longer has, and files a published export no longer has."""
+    new = {e["dir"]: {f["path"] for f in e["files"]} for m in index["models"] for e in m["exports"]}
+    out = []
+    for m in remote["models"]:
+        for e in m["exports"]:
+            if e["dir"] not in new:
+                out.append(f"models/{e['dir']}/**")
+            else:
+                out += [f"models/{e['dir']}/{f['path']}" for f in e["files"] if f["path"] not in new[e["dir"]]]
+    return out
+
+
 def remote_index():
     """The repo's current `index.json`: (index, None), ({"models": []}, None) when it has none, (None, reason) when
     the hub is not reachable."""
@@ -311,11 +360,7 @@ def remote_index():
         return None, f"{url}: {e.reason}"
 
 
-def dry_run(index):
-    remote, reason = remote_index()
-    if remote is None:
-        print(f"remote index not reachable ({reason}); listing the local index only")
-        remote = {"models": []}
+def dry_run(index, remote, carried):
     old = {e["dir"]: (m["name"], e) for m in remote["models"] for e in m["exports"]}
     new = {e["dir"]: (m["name"], e) for m in index["models"] for e in m["exports"]}
     upload = 0
@@ -324,6 +369,9 @@ def dry_run(index):
             print(f"remove  {d}  {old[d][0]}")
             continue
         name, e = new[d]
+        if d in carried:
+            print(f"keep    {d}  {name}  (hub only)")
+            continue
         before = {f["path"]: f["sha256"] for f in old[d][1]["files"]} if d in old else {}
         changed = [f for f in e["files"] if before.get(f["path"]) != f["sha256"]]
         gone = sorted(set(before) - {f["path"] for f in e["files"]})
@@ -342,15 +390,16 @@ def dry_run(index):
           f"upload {gib(upload)} plus index.json and README.md")
 
 
-def push(stage_dir):
+def push(stage_dir, deletes):
     from huggingface_hub import HfApi, get_token
 
     if get_token() is None:
         raise SystemExit("no Hugging Face token: set HF_TOKEN or run `huggingface-cli login`")
-    # One commit: the exports, index.json and the card land together; staged-away exports are deleted remotely.
+    # One commit: the exports, index.json and the card land together; `deletes` (removed exports, files a new
+    # version dropped) go in the same commit, carried-over exports are not touched.
     info = HfApi().upload_folder(repo_id=REPO, repo_type="model", folder_path=stage_dir,
                                  commit_message="Update Sabitori models", ignore_patterns=[".cache/**"],
-                                 delete_patterns=["models/**"])
+                                 delete_patterns=deletes or None)
     print(f"uploaded: {info.commit_url}")
 
 
@@ -371,6 +420,9 @@ def main():
     p.add_argument("--stage", metavar="DIR", help="build the repo layout in DIR")
     p.add_argument("--dry-run", action="store_true", help="print what an upload would change on the remote")
     p.add_argument("--upload", action="store_true", help=f"push the staged DIR to {REPO} (needs --stage)")
+    p.add_argument("--only-published", action="store_true",
+                   help="leave out local exports the hub does not have yet")
+    p.add_argument("--remove", nargs="+", default=[], metavar="DIR", help="delete these exports from the hub")
     a = p.parse_args()
     if a.upload and not a.stage:
         p.error("--upload pushes the staged folder: give --stage DIR")
@@ -382,16 +434,27 @@ def main():
         credits = json.load(f)["models"]
     if not a.cli or not os.path.isfile(a.cli):
         p.error("no sabitori-cli: build it (cargo build --workspace) or give --cli EXE")
-    index, manifests = build_index(a.models_dir, credits, a.cli)
+    remote, reason = remote_index()
+    if remote is None:
+        if a.stage or a.upload:
+            raise SystemExit(f"the hub's index.json is needed to keep its other exports: {reason}")
+        print(f"remote index not reachable ({reason}); listing the local index only")
+        remote = {"models": []}
+    index, manifests = build_index(a.models_dir, credits, a.cli,
+                                   {e["dir"] for m in remote["models"] for e in m["exports"]} if a.only_published else None)
+    local = {e["dir"] for m in index["models"] for e in m["exports"]}
+    if gone := sorted(set(a.remove) & local):
+        p.error(f"--remove names exports still in the models dir: {', '.join(gone)}")
+    carried = merge_remote(index, manifests, remote, set(a.remove))
     if not index["models"]:
-        raise SystemExit(f"no exports in {a.models_dir}")
+        raise SystemExit(f"no exports in {a.models_dir} or on the hub")
     if a.stage:
         os.makedirs(a.stage, exist_ok=True)
-        stage(a.stage, a.models_dir, index, readme(index, manifests, credits))
+        stage(a.stage, a.models_dir, index, readme(index, manifests, credits), local)
     if a.dry_run:
-        dry_run(index)
+        dry_run(index, remote, set(carried))
     if a.upload:
-        push(a.stage)
+        push(a.stage, delete_patterns(index, remote))
 
 
 if __name__ == "__main__":

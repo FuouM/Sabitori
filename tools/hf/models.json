@@ -590,6 +590,62 @@
         "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.24/scformer_fp16_musdb_only_sdr_9.0584.ckpt"
       }
     },
+    "subroformer_base_4stem_1400000_ema.safetensors": {
+      "family": "mdxC",
+      "hash": "2fb658f5eccb6d1af72455775ac4b940",
+      "author": "Chunyat Wu, Chuang Ding, Paris Smaragdis, Qiuqiang Kong (SubRoformer base, 1.4M steps EMA)",
+      "sourceUrl": "https://huggingface.co/archimickey/SubRoformer",
+      "license": "MIT",
+      "licenseUrl": "https://huggingface.co/archimickey/SubRoformer/blob/main/LICENSE",
+      "note": "48 kHz; vocals, bass, drums, other. Upstream training used MUSDB18-HQ (academic/non-commercial dataset terms) and internal tracks.",
+      "msst": {
+        "modelType": "sub_roformer",
+        "config": "https://huggingface.co/archimickey/SubRoformer/resolve/main/configs/sbroformer_base_4stem.yaml",
+        "weights": "https://huggingface.co/archimickey/SubRoformer/resolve/main/checkpoints/subroformer_base_4stem_1400000_ema.safetensors"
+      }
+    },
+    "subroformer_base_4stem_1400000_ema_fp16.safetensors": {
+      "family": "mdxC",
+      "hash": "06a1885e89f21f974f2de02db1cc199d",
+      "author": "Chunyat Wu, Chuang Ding, Paris Smaragdis, Qiuqiang Kong (SubRoformer base, 1.4M steps EMA, FP16)",
+      "sourceUrl": "https://huggingface.co/archimickey/SubRoformer",
+      "license": "MIT",
+      "licenseUrl": "https://huggingface.co/archimickey/SubRoformer/blob/main/LICENSE",
+      "note": "48 kHz; vocals, bass, drums, other. FP16 copy of the base weights. Upstream training used MUSDB18-HQ (academic/non-commercial dataset terms) and internal tracks.",
+      "msst": {
+        "modelType": "sub_roformer",
+        "config": "https://huggingface.co/archimickey/SubRoformer/resolve/main/configs/sbroformer_base_4stem.yaml",
+        "weights": "https://huggingface.co/archimickey/SubRoformer/resolve/main/checkpoints/subroformer_base_4stem_1400000_ema_fp16.safetensors"
+      }
+    },
+    "subroformer_base_4stem_1400000_ema_perceptual_finetuned_200000.safetensors": {
+      "family": "mdxC",
+      "hash": "27aaff92559c6ff971bdf306737191dd",
+      "author": "Chunyat Wu, Chuang Ding, Paris Smaragdis, Qiuqiang Kong (SubRoformer, perceptual fine-tune +200k steps EMA, SiLU fusion)",
+      "sourceUrl": "https://huggingface.co/archimickey/SubRoformer",
+      "license": "MIT",
+      "licenseUrl": "https://huggingface.co/archimickey/SubRoformer/blob/main/LICENSE",
+      "note": "48 kHz; vocals, bass, drums, other. Upstream training used MUSDB18-HQ (academic/non-commercial dataset terms) and internal tracks.",
+      "msst": {
+        "modelType": "sub_roformer",
+        "config": "https://huggingface.co/archimickey/SubRoformer/resolve/main/configs/sbroformer_base_4stem_silu.yaml",
+        "weights": "https://huggingface.co/archimickey/SubRoformer/resolve/main/checkpoints/subroformer_base_4stem_1400000_ema_perceptual_finetuned_200000.safetensors"
+      }
+    },
+    "subroformer_base_4stem_1400000_ema_perceptual_finetuned_200000_fp16.safetensors": {
+      "family": "mdxC",
+      "hash": "9234d509126931ffeb5999c743a56642",
+      "author": "Chunyat Wu, Chuang Ding, Paris Smaragdis, Qiuqiang Kong (SubRoformer, perceptual fine-tune +200k steps EMA, SiLU fusion, FP16)",
+      "sourceUrl": "https://huggingface.co/archimickey/SubRoformer",
+      "license": "MIT",
+      "licenseUrl": "https://huggingface.co/archimickey/SubRoformer/blob/main/LICENSE",
+      "note": "48 kHz; vocals, bass, drums, other. FP16 copy of the perceptual fine-tune. Upstream training used MUSDB18-HQ (academic/non-commercial dataset terms) and internal tracks.",
+      "msst": {
+        "modelType": "sub_roformer",
+        "config": "https://huggingface.co/archimickey/SubRoformer/resolve/main/configs/sbroformer_base_4stem_silu.yaml",
+        "weights": "https://huggingface.co/archimickey/SubRoformer/resolve/main/checkpoints/subroformer_base_4stem_1400000_ema_perceptual_finetuned_200000_fp16.safetensors"
+      }
+    },
     "scformer_fp16_musdb_moises_sdr_9.3759.ckpt": {
       "family": "mdxC",
       "hash": "f57f788b284effbc82c4d642e493e578",
@@ -629,6 +685,423 @@
         "modelType": "swin_upernet",
         "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.2/config_vocals_swin_upernet.yaml",
         "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.2/model_swin_upernet_ep_56_sdr_10.6703.ckpt"
+      }
+    },
+    "model_vocals_htdemucs_sdr_8.78.ckpt": {
+      "family": "mdxC",
+      "hash": "b35454beffc0c3b7bf76f25b86419477",
+      "author": "ZFTurbo (HTDemucs4 vocals finetune)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.0",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "htdemucs",
+        "config": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/3e6b5011d1a1cd827bd755e87604b11e1d659d5c/configs/config_vocals_htdemucs.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.0/model_vocals_htdemucs_sdr_8.78.ckpt"
+      }
+    },
+    "htdemucs.th": {
+      "family": "mdxC",
+      "hash": "dac7f142d5adf52ee84c1e900a3c2725",
+      "author": "Meta AI Research (HTDemucs4 `htdemucs`, 4 stems)",
+      "sourceUrl": "https://github.com/facebookresearch/demucs",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/demucs/blob/main/LICENSE",
+      "note": "Demucs (code and pretrained models) is MIT. Demucs file 955717e8-8726e21a.th.",
+      "msst": {
+        "modelType": "htdemucs",
+        "config": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/3e6b5011d1a1cd827bd755e87604b11e1d659d5c/configs/config_musdb18_htdemucs.yaml",
+        "weights": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th"
+      }
+    },
+    "htdemucs_ft_drums.th": {
+      "family": "mdxC",
+      "hash": "f155bd90b3304c9a417e6353017c6a68",
+      "author": "Meta AI Research (HTDemucs4 `htdemucs_ft` drums; 4 stems, only drums is good)",
+      "sourceUrl": "https://github.com/facebookresearch/demucs",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/demucs/blob/main/LICENSE",
+      "note": "Demucs (code and pretrained models) is MIT. Demucs file f7e0c4bc-ba3fe64a.th.",
+      "msst": {
+        "modelType": "htdemucs",
+        "config": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/3e6b5011d1a1cd827bd755e87604b11e1d659d5c/configs/config_musdb18_htdemucs.yaml",
+        "weights": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/f7e0c4bc-ba3fe64a.th"
+      }
+    },
+    "htdemucs_ft_bass.th": {
+      "family": "mdxC",
+      "hash": "74b71a3be3aa84f3f7585bc9d638d742",
+      "author": "Meta AI Research (HTDemucs4 `htdemucs_ft` bass; 4 stems, only bass is good)",
+      "sourceUrl": "https://github.com/facebookresearch/demucs",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/demucs/blob/main/LICENSE",
+      "note": "Demucs (code and pretrained models) is MIT. Demucs file d12395a8-e57c48e6.th.",
+      "msst": {
+        "modelType": "htdemucs",
+        "config": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/3e6b5011d1a1cd827bd755e87604b11e1d659d5c/configs/config_musdb18_htdemucs.yaml",
+        "weights": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/d12395a8-e57c48e6.th"
+      }
+    },
+    "htdemucs_ft_other.th": {
+      "family": "mdxC",
+      "hash": "1614845412a106d95c84ad2b6b13d138",
+      "author": "Meta AI Research (HTDemucs4 `htdemucs_ft` other; 4 stems, only other is good)",
+      "sourceUrl": "https://github.com/facebookresearch/demucs",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/demucs/blob/main/LICENSE",
+      "note": "Demucs (code and pretrained models) is MIT. Demucs file 92cfc3b6-ef3bcb9c.th.",
+      "msst": {
+        "modelType": "htdemucs",
+        "config": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/3e6b5011d1a1cd827bd755e87604b11e1d659d5c/configs/config_musdb18_htdemucs.yaml",
+        "weights": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/92cfc3b6-ef3bcb9c.th"
+      }
+    },
+    "htdemucs_ft_vocals.th": {
+      "family": "mdxC",
+      "hash": "34ad6f7fa6d2deec1461a130c0e8df45",
+      "author": "Meta AI Research (HTDemucs4 `htdemucs_ft` vocals; 4 stems, only vocals is good)",
+      "sourceUrl": "https://github.com/facebookresearch/demucs",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/demucs/blob/main/LICENSE",
+      "note": "Demucs (code and pretrained models) is MIT. Demucs file 04573f0d-f3cf25b2.th.",
+      "msst": {
+        "modelType": "htdemucs",
+        "config": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/3e6b5011d1a1cd827bd755e87604b11e1d659d5c/configs/config_musdb18_htdemucs.yaml",
+        "weights": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/04573f0d-f3cf25b2.th"
+      }
+    },
+    "htdemucs_6s.th": {
+      "family": "mdxC",
+      "hash": "d0b47a9308d979042a60bdd3d1579d1e",
+      "author": "Meta AI Research (HTDemucs4 `htdemucs_6s`, 6 stems: + guitar, piano)",
+      "sourceUrl": "https://github.com/facebookresearch/demucs",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/demucs/blob/main/LICENSE",
+      "note": "Demucs (code and pretrained models) is MIT. Demucs file 5c90dfd2-34c22ccb.th.",
+      "msst": {
+        "modelType": "htdemucs",
+        "config": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/3e6b5011d1a1cd827bd755e87604b11e1d659d5c/configs/config_htdemucs_6stems.yaml",
+        "weights": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th"
+      }
+    },
+    "hdemucs_mmi.th": {
+      "family": "mdxC",
+      "hash": "f62ee3bcbbdf84cbc0b32927f43eff50",
+      "author": "Meta AI Research (Demucs3 `hdemucs_mmi`, hybrid Demucs, 4 stems)",
+      "sourceUrl": "https://github.com/facebookresearch/demucs",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/demucs/blob/main/LICENSE",
+      "note": "Demucs (code and pretrained models) is MIT. Demucs file 75fc33f5-1941ce65.th.",
+      "msst": {
+        "modelType": "htdemucs",
+        "config": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/3e6b5011d1a1cd827bd755e87604b11e1d659d5c/configs/config_musdb18_demucs3_mmi.yaml",
+        "weights": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/75fc33f5-1941ce65.th"
+      }
+    },
+    "model_drumsep.th": {
+      "family": "mdxC",
+      "hash": "9c9886a15b902fd1c3b39865e81fc3df",
+      "author": "inagoy (DrumSep, hybrid Demucs: kick, snare, cymbals, toms)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.5",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "Released with MSST (code MIT); no license is stated for the weights.",
+      "msst": {
+        "modelType": "htdemucs",
+        "config": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/3e6b5011d1a1cd827bd755e87604b11e1d659d5c/configs/config_drumsep.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.5/model_drumsep.th"
+      }
+    },
+    "MelBandRoformer.ckpt": {
+      "family": "mdxC",
+      "hash": "e4ca75912fcff3224a19058e55facfbf",
+      "author": "KimberleyJensen (Mel-Band Roformer vocals)",
+      "sourceUrl": "https://huggingface.co/KimberleyJSN/melbandroformer",
+      "license": "MIT",
+      "licenseUrl": "https://huggingface.co/KimberleyJSN/melbandroformer",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/main/configs/KimberleyJensen/config_vocals_mel_band_roformer_kj.yaml",
+        "weights": "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/main/MelBandRoformer.ckpt"
+      }
+    },
+    "mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt": {
+      "family": "mdxC",
+      "hash": "86bf68ec57430c970e02aa0a5ba8b19f",
+      "author": "aufr33 and viperx (Mel-Band Roformer crowd)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v.1.0.4",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v.1.0.4/model_mel_band_roformer_crowd.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v.1.0.4/mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt"
+      }
+    },
+    "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt": {
+      "family": "mdxC",
+      "hash": "cf182fcefa21d89133cdcd5576372086",
+      "author": "anvuew (Mel-Band Roformer dereverb)",
+      "sourceUrl": "https://huggingface.co/anvuew/dereverb_mel_band_roformer",
+      "license": "GPL-3.0",
+      "licenseUrl": "https://huggingface.co/anvuew/dereverb_mel_band_roformer",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://huggingface.co/anvuew/dereverb_mel_band_roformer/resolve/main/dereverb_mel_band_roformer_anvuew.yaml",
+        "weights": "https://huggingface.co/anvuew/dereverb_mel_band_roformer/resolve/main/dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt"
+      }
+    },
+    "denoise_mel_band_roformer_aufr33_sdr_27.9959.ckpt": {
+      "family": "mdxC",
+      "hash": "7b68127602677f89eb18af38906025ee",
+      "author": "aufr33 (Mel-Band Roformer denoise)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v.1.0.7",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v.1.0.7/model_mel_band_roformer_denoise.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v.1.0.7/denoise_mel_band_roformer_aufr33_sdr_27.9959.ckpt"
+      }
+    },
+    "denoise_mel_band_roformer_aufr33_aggr_sdr_27.9768.ckpt": {
+      "family": "mdxC",
+      "hash": "4cca5c2580488368c906e643d3e26325",
+      "author": "aufr33 (Mel-Band Roformer denoise, aggressive)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v.1.0.7",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v.1.0.7/model_mel_band_roformer_denoise.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v.1.0.7/denoise_mel_band_roformer_aufr33_aggr_sdr_27.9768.ckpt"
+      }
+    },
+    "dereverb-echo_mel_band_roformer_sdr_10.0169.ckpt": {
+      "family": "mdxC",
+      "hash": "839c437a4d109b1fd39522ee08974a76",
+      "author": "Sucial (SUC-DriverOld) (Mel-Band Roformer dereverb/de-echo)",
+      "sourceUrl": "https://huggingface.co/Sucial/Dereverb-Echo_Mel_Band_Roformer",
+      "license": "CC-BY-NC-SA-4.0",
+      "licenseUrl": "https://huggingface.co/Sucial/Dereverb-Echo_Mel_Band_Roformer",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://huggingface.co/Sucial/Dereverb-Echo_Mel_Band_Roformer/resolve/main/config_dereverb-echo_mel_band_roformer.yaml",
+        "weights": "https://huggingface.co/Sucial/Dereverb-Echo_Mel_Band_Roformer/resolve/main/dereverb-echo_mel_band_roformer_sdr_10.0169.ckpt"
+      }
+    },
+    "model_mel_band_roformer_experimental_ep_53_sdr_5.1235.ckpt": {
+      "family": "mdxC",
+      "hash": "4f8b2e75721b28fbb147e326ff1a40c5",
+      "author": "ZFTurbo (Mel-Band Roformer MUSDB18HQ experiment)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/main/docs/mel_roformer_experiments.md",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights. Trained with MSST's mel_band_roformer (Nov 2024); \"experimental\" in the name is the run's label, not the model type.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_experimental_ep_53_sdr_5.1235_config_mel_64_2_1_88200_experimental.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_experimental_ep_53_sdr_5.1235.ckpt"
+      }
+    },
+    "model_mel_band_roformer_ep_38_sdr_6.4698.ckpt": {
+      "family": "mdxC",
+      "hash": "a1f3f19655a8e2bc9f1c00be699227f1",
+      "author": "ZFTurbo (Mel-Band Roformer MUSDB18HQ experiment)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/main/docs/mel_roformer_experiments.md",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_ep_38_sdr_6.4698.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_ep_38_sdr_6.4698.ckpt"
+      }
+    },
+    "model_mel_band_roformer_experimental_ep_166_sdr_6.7022.ckpt": {
+      "family": "mdxC",
+      "hash": "1e75b1d750357657ae535a58787d1754",
+      "author": "ZFTurbo (Mel-Band Roformer MUSDB18HQ experiment)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/main/docs/mel_roformer_experiments.md",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights. Trained with MSST's mel_band_roformer (Nov 2024); \"experimental\" in the name is the run's label, not the model type.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_experimental_ep_166_sdr_6.7022_config_mel_128_4_1_88200_big_fft_4096.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_experimental_ep_166_sdr_6.7022.ckpt"
+      }
+    },
+    "model_mel_band_roformer_ep_168_sdr_7.8127.ckpt": {
+      "family": "mdxC",
+      "hash": "deba3667aafcc8a1424a92c9021eacae",
+      "author": "ZFTurbo (Mel-Band Roformer MUSDB18HQ experiment)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/main/docs/mel_roformer_experiments.md",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_ep_168_sdr_7.8127_config_mel_256_6_1_88200.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_ep_168_sdr_7.8127.ckpt"
+      }
+    },
+    "model_mel_band_roformer_experimental_ep_15_sdr_6.4908.ckpt": {
+      "family": "mdxC",
+      "hash": "bba48cf8ca97659db1090e1e62c400cc",
+      "author": "ZFTurbo (Mel-Band Roformer MUSDB18HQ experiment)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/main/docs/mel_roformer_experiments.md",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights. Trained with MSST's mel_band_roformer (Nov 2024); \"experimental\" in the name is the run's label, not the model type.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_experimental_ep_15_sdr_6.4908.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_experimental_ep_15_sdr_6.4908.ckpt"
+      }
+    },
+    "model_mel_band_roformer_experimental_ep_9_sdr_6.5254.ckpt": {
+      "family": "mdxC",
+      "hash": "089be279e812124f3e15b311e0ae8c84",
+      "author": "ZFTurbo (Mel-Band Roformer MUSDB18HQ experiment)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/main/docs/mel_roformer_experiments.md",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights. Trained with MSST's mel_band_roformer (Nov 2024); \"experimental\" in the name is the run's label, not the model type.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_experimental_ep_9_sdr_6.5254.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_experimental_ep_9_sdr_6.5254.ckpt"
+      }
+    },
+    "model_mel_band_roformer_experimental_ep_48_sdr_7.0412.ckpt": {
+      "family": "mdxC",
+      "hash": "8124787753d53ed214bba2630e78c1bb",
+      "author": "ZFTurbo (Mel-Band Roformer MUSDB18HQ experiment)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/main/docs/mel_roformer_experiments.md",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights. Trained with MSST's mel_band_roformer (Nov 2024); \"experimental\" in the name is the run's label, not the model type.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_experimental_ep_48_sdr_7.0412_config_mel_128_4_1_352800_big_fft_4096.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_experimental_ep_48_sdr_7.0412.ckpt"
+      }
+    },
+    "model_mel_band_roformer_ep_1_sdr_8.2175.ckpt": {
+      "family": "mdxC",
+      "hash": "e318c4ecd82008501aa313c3fe09edfd",
+      "author": "ZFTurbo (Mel-Band Roformer MUSDB18HQ experiment)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/main/docs/mel_roformer_experiments.md",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_ep_1_sdr_8.2175.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_ep_1_sdr_8.2175.ckpt"
+      }
+    },
+    "model_mel_band_roformer_ep_7_sdr_6.8652.ckpt": {
+      "family": "mdxC",
+      "hash": "a625b2d1bb679122a1a1cc7a23f9a9e5",
+      "author": "ZFTurbo (Mel-Band Roformer MUSDB18HQ experiment)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/main/docs/mel_roformer_experiments.md",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "mel_band_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_ep_7_sdr_6.8652.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.11/model_mel_band_roformer_ep_7_sdr_6.8652.ckpt"
+      }
+    },
+    "model_vocals_mdx23c_sdr_10.17.ckpt": {
+      "family": "mdxC",
+      "hash": "99b6ceaae542265a3b6d657bf9fde79f",
+      "author": "ZFTurbo (MDX23C vocals)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.0",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "mdx23c",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.0/config_vocals_mdx23c.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.0/model_vocals_mdx23c_sdr_10.17.ckpt"
+      }
+    },
+    "model_mdx23c_ep_168_sdr_7.0207.ckpt": {
+      "family": "mdxC",
+      "hash": "89794578498567b70373416ea6809a4d",
+      "author": "ZFTurbo (MDX23C, MUSDB18 4 stems)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.1",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "mdx23c",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.1/config_musdb18_mdx23c.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.1/model_mdx23c_ep_168_sdr_7.0207.ckpt"
+      }
+    },
+    "model_bs_roformer_ep_937_sdr_10.5309.ckpt": {
+      "family": "mdxC",
+      "hash": "e733736763234047587931fc35322fd9",
+      "author": "viperx (BS-Roformer other)",
+      "sourceUrl": "https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "bs_roformer",
+        "config": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/main/configs/viperx/model_bs_roformer_ep_937_sdr_10.5309.yaml",
+        "weights": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_937_sdr_10.5309.ckpt"
+      }
+    },
+    "scnet_checkpoint_musdb18.ckpt": {
+      "family": "mdxC",
+      "hash": "6e749f5803b8baa7988a10393bb96df1",
+      "author": "starrytong (SCNet small)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v.1.0.6",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The SCNet and MSST code are MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "scnet",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v.1.0.6/config_musdb18_scnet.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v.1.0.6/scnet_checkpoint_musdb18.ckpt"
+      }
+    },
+    "model_scnet_sdr_9.3244.ckpt": {
+      "family": "mdxC",
+      "hash": "77dd1942c0feb5c04ad0b4effa34fbc6",
+      "author": "ZFTurbo (SCNet large by starrytong)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.8",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The SCNet and MSST code are MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "scnet",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.8/config_musdb18_scnet_large.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.8/model_scnet_sdr_9.3244.ckpt"
+      }
+    },
+    "SCNet-large_starrytong_fixed.ckpt": {
+      "family": "mdxC",
+      "hash": "bb845b04a3cb0d7a32cdb1f2ce1e007c",
+      "author": "starrytong (SCNet large)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.9",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The SCNet and MSST code are MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "scnet",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.9/config_musdb18_scnet_large_starrytong.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.9/SCNet-large_starrytong_fixed.ckpt"
       }
     }
   }

@@ -31,6 +31,9 @@ MSST_COMMIT = "3e6b5011d1"  # ZFTurbo/Music-Source-Separation-Training sources v
 MODELS_JSON = os.path.join(TOOLS, "hf", "models.json")
 WEIGHTS_DIR = os.path.join(os.path.dirname(TOOLS), ".references", "msst-weights")
 SAMPLE_RATE = 44100
+# model types whose export runs at the config's audio.sample_rate (manifest `sampleRate`; the engine resamples the mix
+# to it and writes the stems at it, as MSST's inference loads at the config's rate and writes at it)
+OWN_RATE_TYPES = ("sub_roformer",)
 
 
 def entries():
@@ -55,10 +58,27 @@ def stem_name(s):
     return s[:1].upper() + s[1:]
 
 
-def chunk_size(cfg):
-    """utils/model_utils.py demix (generic mode): inference.chunk_size when the config has it, else audio.chunk_size."""
+def chunk_size(cfg, model_type):
+    """utils/model_utils.py demix: in demucs mode (model_type htdemucs) training.samplerate * training.segment; in
+    generic mode inference.chunk_size when the config has it, else audio.chunk_size."""
+    if model_type == "htdemucs":
+        size = cfg["training"]["samplerate"] * cfg["training"]["segment"]
+        if size != int(size):
+            raise SystemExit(f"demucs chunk samplerate * segment = {size} is not a whole number of samples")
+        return int(size)
     inference = cfg.get("inference") or {}
     return inference["chunk_size"] if "chunk_size" in inference else cfg["audio"]["chunk_size"]
+
+
+def sample_rate(cfg):
+    """inference.py:63: the rate MSST loads the mix at (and writes the stems at)."""
+    return int(cfg["audio"].get("sample_rate", SAMPLE_RATE))
+
+
+def normalize(cfg):
+    """inference.py:105-107: `inference.normalize: true` runs the model on the track normalised by its mono mix's
+    mean and std (manifest `normalize`)."""
+    return (cfg.get("inference") or {}).get("normalize") is True
 
 
 def resolve(name, entry, ported):
@@ -87,10 +107,8 @@ def resolve(name, entry, ported):
         info.model_type = model_type
     else:
         info.reason = f"MSST model_type {model_type!r} is not ported"
-    if info.supported and int(cfg["audio"].get("sample_rate", SAMPLE_RATE)) != SAMPLE_RATE:
+    if info.supported and sample_rate(cfg) != SAMPLE_RATE and model_type not in OWN_RATE_TYPES:
         info.reason, info.model_type = f"sample rate {cfg['audio']['sample_rate']} (Sabitori runs MDX-C at 44.1 kHz)", None
-    if info.supported and (cfg.get("inference") or {}).get("normalize") is True:
-        info.reason, info.model_type = "inference.normalize is not implemented in Sabitori's MDX-C loop", None
     return info
 
 
@@ -111,10 +129,20 @@ def build_model(info, build):
     """MSST's module for `info` (`build(info)`: the family's constructor call), weights loaded strictly as
     load_start_checkpoint (inference) does, in fp32 (some checkpoints are stored in fp16), eval."""
     model = build(info)
-    ckpt = torch.load(info.path, map_location="cpu", weights_only=False)
-    for key in ("state", "state_dict", "model_state_dict"):
-        if key in ckpt:
-            ckpt = ckpt[key]
-    ckpt = {k.replace("_orig_mod.", ""): v for k, v in ckpt.items()}  # strip_compile_prefix
-    model.load_state_dict(ckpt)
+    model.load_state_dict(state_dict(info.path))
     return model.float().eval()
+
+
+def state_dict(path):
+    """The checkpoint's weights as load_start_checkpoint (inference) loads them; a `.safetensors` checkpoint
+    (SubRoformer, which MSST's torch.load cannot read) is its tensors, loaded with safetensors."""
+    if path.endswith(".safetensors"):
+        from safetensors.torch import load_file
+
+        ckpt = load_file(path)
+    else:
+        ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        for key in ("state", "state_dict", "model_state_dict"):
+            if key in ckpt:
+                ckpt = ckpt[key]
+    return {k.replace("_orig_mod.", ""): v for k, v in ckpt.items()}  # strip_compile_prefix

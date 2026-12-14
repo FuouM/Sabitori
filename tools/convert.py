@@ -62,7 +62,8 @@ FAMILIES = {BS: "roformer", BS2: "roformer", MEL: "roformer", SCNET: "scnet", MD
             "bs_roformer": "roformer_msst", "bs_conformer": "roformer_msst", "bs_mamba2": "bs_mamba2",
             "scnet_tran": "scnet_msst", "scnet_masked": "scnet_msst", "dttnet": "dttnet",
             "segm_models": "spec_unet", "swin_upernet": "spec_unet", "sc_former": "sc_former",
-            "scnet_roformer": "sc_former"}
+            "scnet_roformer": "sc_former", "mel_band_roformer": "roformer_msst", "mdx23c": "mdx23c", "scnet": "scnet",
+            "htdemucs": "htdemucs", "sub_roformer": "sub_roformer"}
 
 
 def family(model_type):
@@ -84,6 +85,10 @@ class Geometry:
         self.normalization = "frameLength"  # torch.stft normalized=True: 1/sqrt(n_fft)
         # torch.stft center=True; else frames from pad_left zeros (manifest `center`, `padLeft`), Nyquist bin kept
         self.center, self.pad_left, self.drop_nyquist = True, 0, False
+        # "demucs": the model's own `_spec` / `_ispec` (manifest stft `layout`; the model also reads and writes the
+        # chunk's waveform: `mix`, `wave_out`)
+        self.layout = None
+        self.subband = None
         kind = family(info.model_type).GEOMETRY  # which STFT the model runs (families/__init__.py)
         if callable(kind):
             g = kind(model, chunk)
@@ -94,6 +99,12 @@ class Geometry:
             self.center = g.get("center", self.center)
             self.pad_left = g.get("pad_left", self.pad_left)
             self.drop_nyquist = g.get("drop_nyquist", self.drop_nyquist)
+            self.layout = g.get("layout")
+            # SubRoformer: the host hands over each chunk's analytic signal in `subband` polyphase components and
+            # takes back waveforms (manifest `subband`); the STFT fields describe the graph's own subband STFT
+            self.subband = g.get("subband")
+            if self.layout == "demucs":
+                self.spec_fn, self.ispec_fn = g["spec"], g["ispec"]
         elif kind == "mdx23c":
             self.n_fft = self.win = model.stft.n_fft
             self.hop = model.stft.hop_length
@@ -136,7 +147,15 @@ class Geometry:
             raise ValueError("STFT pad_left needs center=False")
         if not self.center and (self.pad_mode != "constant" or self.win != self.n_fft or self.normalized):
             raise ValueError("uncentred STFT: zero padding, a full-length window, no normalization")
-        if self.center:
+        if self.subband:
+            self.dim_t = g["dim_t"]  # the subband STFT's frames
+        elif self.layout == "demucs":
+            # demucs `_spec`: ceil(L / hop) frames (hop = n_fft / 4, periodic Hann, normalized, Nyquist dropped)
+            if (self.hop * 4, self.win, self.window, self.normalized, self.drop_nyquist, self.pad_right) != (
+                    self.n_fft, self.n_fft, "hann", True, True, 0):
+                raise ValueError("demucs layout: hop n_fft/4, full Hann window, normalized, no Nyquist, no padRight")
+            self.dim_t = -(-chunk // self.hop)
+        elif self.center:
             self.dim_t = 1 + (chunk + self.pad_right) // self.hop
         else:
             self.dim_t = 1 + (self.pad_left + chunk + self.pad_right - self.n_fft) // self.hop
@@ -149,6 +168,8 @@ class Geometry:
             e["center"], e["padLeft"] = False, self.pad_left
         if self.drop_nyquist:
             e["dropNyquist"] = True
+        if self.layout:
+            e["layout"] = self.layout
         return e
 
     def _window(self):
@@ -166,7 +187,17 @@ class Geometry:
         return bool(self.normalized) and self.normalization == "frameLength"
 
     def stft(self, audio):
-        """audio [B, S, chunk] -> spec [B, S, F, T, 2]"""
+        """audio [B, S, chunk] -> spec [B, S, F, T, 2]; subband: [B, S, 2, factor, chunk / factor], the analytic
+        signal's polyphase components (sample t1 * factor + t2 at [.., t2, t1])"""
+        if self.subband:
+            from models.sub_roformer.frontend.subband.dsp.analytic import real_to_analytic
+
+            z = real_to_analytic(audio)
+            B, S, L = audio.shape
+            z = torch.stack([z.real, z.imag], 2).reshape(B, S, 2, L // self.subband, self.subband)
+            return z.transpose(3, 4).contiguous()
+        if self.layout == "demucs":
+            return torch.view_as_real(self.spec_fn(audio))
         if self.pad_right or self.pad_left:
             audio = F.pad(audio, (self.pad_left, self.pad_right))
         B, S, L = audio.shape
@@ -183,7 +214,11 @@ class Geometry:
 
     def istft(self, spec_out):
         """spec_out [B, N, S, F, T, 2] -> audio [B, N, S, chunk] (`length` = chunk + padRight, then cropped)"""
+        if self.subband:  # [N * S, chunk] (stem-major): the waveforms already
+            return spec_out.reshape(1, -1, 2, self.chunk)
         B, N, S, Fr, T, _ = spec_out.shape
+        if self.layout == "demucs":
+            return self.ispec_fn(torch.view_as_complex(spec_out.contiguous()), self.chunk)
         z = torch.view_as_complex(spec_out.reshape(B * N * S, Fr, T, 2).contiguous())
         if self.drop_nyquist:
             z = F.pad(z, (0, 0, 0, 1))
@@ -214,15 +249,21 @@ def convert_one(info, a, uvr):
     with phases("build"):
         model = msst.build_model(info, fam.build_msst) if from_msst else mdxc_uvr.build_model(info)
     # MSST's demix runs its config's chunk; --dim-t is UVR's segment size (find_hop_size * (N - 1)) for either source
-    chunk = msst.chunk_size(info.cfg) if from_msst and a.dim_t is None else mdxc_uvr.chunk_size(info.cfg, a.dim_t)
+    if from_msst and info.model_type == "htdemucs" and a.dim_t is not None:
+        raise SystemExit(f"{info.name}: --dim-t does not apply to MSST's demucs mode (chunk = samplerate * segment)")
+    chunk = (msst.chunk_size(info.cfg, info.model_type) if from_msst and a.dim_t is None
+             else mdxc_uvr.chunk_size(info.cfg, a.dim_t))
     geo = Geometry(info, model, chunk)
+    rate = msst.sample_rate(info.cfg) if from_msst else mdxc_uvr.SAMPLE_RATE  # the audio's (manifest `sampleRate`)
+    # The Demucs hybrids also read the chunk's waveform and write their time branch's stems (added after the iSTFT).
+    wave = geo.layout == "demucs"
     out_dir = export_dir(a.out, info.name, f"t{geo.dim_t}")
     if skipped := existing_export(out_dir, a.force, info.name, MDXC_FORMATS):
         return skipped
     log(f"{info.name}: {info.model_type}, chunk {geo.chunk}, padRight {geo.pad_right}, T {geo.dim_t}")
 
     with phases("audio"):
-        audio = torch.from_numpy(verify_chunk(a.verify_audio, uvr, geo.chunk)).unsqueeze(0)
+        audio = torch.from_numpy(verify_chunk(a.verify_audio, uvr, geo.chunk, rate)).unsqueeze(0)
     # The reference is the unmodified torch forward on CPU (pocketfft, as UVR's CPU/DirectML runs). On CUDA, cuFFT
     # keeps the DC/Nyquist imaginary parts SCNet's FFTs and the Roformers' masks carry (SCNet ~50 dB, Roformers up
     # to 33 dB apart), and even with the iSTFT on CPU the 1101-frame Karaoke_GaboxV1 drifted to 77 dB over its
@@ -234,11 +275,12 @@ def convert_one(info, a, uvr):
     ref_model = copy.deepcopy(model)
     with torch.no_grad():
         spec = geo.stft(audio)
+        feeds = {"spec": spec, "mix": audio} if wave else {"spec": spec}
         stages = fam.build_stages(info, model, audio, spec)
         tmp_dir = partial_dir(out_dir)
         t0 = time.perf_counter()
         with export_rewrites(), fam.rewrites():
-            trace_args, shapes = trace_pass(stages, spec, device)
+            trace_args, shapes = trace_pass(stages, feeds, device)
             for st, args in zip(stages, trace_args):
                 export_stage(tmp_dir, st.module, args, st.file, st.inputs, st.outputs, st.rows)
             variants = fam.variants(tmp_dir, stages, trace_args, shapes)
@@ -281,10 +323,16 @@ def convert_one(info, a, uvr):
     def verify(chain, keep=None):
         """ORT CPU run of a stage chain, iSTFT, SDR against torch; the kept tensors (`run_chain`) as second value."""
         with phases("ortChain"):
-            got, kept, t_ort = run_chain(tmp_dir, chain, spec.numpy(), a.threads, keep)
-        if list(got.shape) != [1, len(info.stems), 2, spec.shape[2], geo.dim_t, 2]:
+            outs, kept, t_ort = run_chain(tmp_dir, chain, {n: v.numpy() for n, v in feeds.items()}, a.threads, keep)
+        got = outs["spec_out"]
+        want = [len(info.stems) * 2, geo.chunk] if geo.subband else [1, len(info.stems), 2, spec.shape[2], geo.dim_t, 2]
+        if list(got.shape) != want:
             raise RuntimeError(f"unexpected spec_out shape {got.shape}")
         est = geo.istft(torch.from_numpy(got)).numpy()
+        if wave:
+            if list(outs["wave_out"].shape) != [1, len(info.stems), 2, geo.chunk]:
+                raise RuntimeError(f"unexpected wave_out shape {outs['wave_out'].shape}")
+            est = outs["wave_out"] + est  # HTDemucs.forward: x = xt + x
         if est.shape != ref.shape:
             raise RuntimeError(f"iSTFT of the graph output {est.shape} != torch forward {ref.shape}")
         return {"cpuSdrDb": round(sdr_db(ref, est), 2), "maxAbsDiff": float(np.abs(ref - est).max()),
@@ -362,19 +410,23 @@ def convert_one(info, a, uvr):
         **({"msst": {"modelType": info.model_type, "config": info.msst_config}} if from_msst else {}),
         "input": "spec",
         "output": "spec_out",
+        **({"waveInput": "mix", "waveOutput": "wave_out", "chunking": "demucs"} if wave else {}),
         "stages": [stage_entry(tmp_dir, st) for st in stages],
         "plans": plan_entries(tmp_dir, plans, variants.pool_factor),
-        "sampleRate": mdxc_uvr.SAMPLE_RATE,
+        **({"stagesPoolFactor": variants.stages_pool_factor} if variants.stages_pool_factor else {}),
+        "sampleRate": rate,
         "chunk": geo.chunk,
         "padRight": geo.pad_right,
         "dimT": geo.dim_t,
         "stft": geo.manifest_stft(),
+        **({"subband": {"factor": geo.subband}} if geo.subband else {}),
         "stems": info.stems,
         "instruments": info.instruments,
         "targetInstrument": info.target,
+        **({"normalize": True} if from_msst and msst.normalize(info.cfg) else {}),
         "converter": {"version": CONVERTER_VERSION,
                       "modelSource": f"MSST@{msst.MSST_COMMIT}" if from_msst else mdxc_uvr.MODEL_SOURCE[info.model_type]},
-        "verify": {"cpuSdrDb": sdr, "chunkSeconds": round(geo.chunk / mdxc_uvr.SAMPLE_RATE, 3),
+        "verify": {"cpuSdrDb": sdr, "chunkSeconds": round(geo.chunk / rate, 3),
                    **{f"{k}CpuSdrDb": v for k, v in checks.items() if k != "main"}},
     }
     manifest["format"] = mdxc_format(manifest)

@@ -5,7 +5,9 @@ Runs upstream ZFTurbo/Music-Source-Separation-Training at `sabiconv.msst.MSST_CO
 `load_start_checkpoint` (inference: strict) and `demix` (`utils/model_utils.py`), as `inference.py` calls them, in plain
 fp32 (`training.use_amp` off; on CUDA, TF32 and reduced-precision reductions off). `--overlap` replaces
 `inference.num_overlap` (Sabitori's MDX-C "Overlap"); batch 1 (the result does not depend on the batch).
-The input must be 44.1 kHz: MSST resamples with librosa's default (soxr), Sabitori as UVR does (resampy).
+The input must be at the config's `audio.sample_rate` (44.1 kHz; SubRoformer 48 kHz): MSST resamples with librosa's
+default (soxr), Sabitori as UVR does (resampy). A `.safetensors` checkpoint (which inference.py's torch.load cannot
+read) is loaded with safetensors and handed to `load_start_checkpoint` the same way.
 
     uv run golden/msst_reference.py --model <models.json file name> --input <audio> --out <dir>
         [--overlap N] [--device cuda|cpu]
@@ -40,6 +42,9 @@ def upstream():
     # the vendored copies (tools/vendor/msst) must not shadow upstream's `models`
     sys.path[:] = [p for p in sys.path if not p.startswith(os.path.join(msst.TOOLS, "vendor"))]
     sys.path.insert(0, MSST_DIR)
+    # MSST's pip dependency demucs (==4.0.0 in its requirements.txt; models/demucs4ht.py, the .th checkpoints'
+    # pickles), vendored unmodified but for an unused diffq import (tools/vendor/demucs)
+    sys.path.append(os.path.join(msst.TOOLS, "vendor", "demucs"))
     for name in [m for m in sys.modules if m == "models" or m.startswith("models.")]:
         del sys.modules[name]
 
@@ -156,7 +161,10 @@ def main():
     model, config = get_model_from_config(model_type, cfg_path)
     if "model_type" in config.training:  # inference.py:214
         model_type = config.training.model_type
-    checkpoint = torch.load(info.path, weights_only=False, map_location="cpu")  # inference.py:216-218
+    if info.path.endswith(".safetensors"):
+        checkpoint = msst.state_dict(info.path)
+    else:
+        checkpoint = torch.load(info.path, weights_only=False, map_location="cpu")  # inference.py:216-218
     load_start_checkpoint(argparse.Namespace(start_check_point=info.path, model_type=model_type,
                                              lora_checkpoint_loralib=None), model, checkpoint, type_="inference",
                           config=config)
@@ -169,11 +177,19 @@ def main():
         config.inference.num_overlap = a.overlap
 
     mix, sr = sf.read(a.input, dtype="float32", always_2d=True)
-    if sr != msst.SAMPLE_RATE:
-        raise SystemExit(f"{a.input}: {sr} Hz; the MSST reference takes 44.1 kHz input only")
+    if sr != msst.sample_rate(config):  # inference.py:63,88: librosa.load(sr=audio.sample_rate)
+        raise SystemExit(f"{a.input}: {sr} Hz; the MSST reference takes {msst.sample_rate(config)} Hz input only")
     mix = mix.T
     if mix.shape[0] == 1 and config.audio.get("num_channels", 2) == 2:  # inference.py: mono to stereo
         mix = np.concatenate([mix, mix], axis=0)
+
+    # inference.py:103-107: `inference.normalize: true` demixes the track normalised by its mono mix's mean and std.
+    # utils/audio_utils.py normalize_audio / denormalize_audio bodies verbatim (the module imports matplotlib).
+    norm_params = None
+    if "normalize" in config.inference and config.inference["normalize"] is True:
+        mono = mix.mean(0)
+        mean, std = mono.mean(), mono.std()
+        mix, norm_params = (mix - mean) / std, {"mean": mean, "std": std}
 
     t0 = time.perf_counter()
     with torch.no_grad():
@@ -184,6 +200,8 @@ def main():
     seconds = time.perf_counter() - t0
     if not isinstance(stems, dict):  # demucs mode, one instrument
         stems = {config.training.instruments[0]: stems}
+    if norm_params is not None:  # inference.py:133-137, every output
+        stems = {k: v * norm_params["std"] + norm_params["mean"] for k, v in stems.items()}
 
     os.makedirs(a.out, exist_ok=True)
     base = os.path.splitext(os.path.basename(a.input))[0]

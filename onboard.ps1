@@ -33,6 +33,7 @@ $Floors = @{
     'Vocal_Restore'                                       = 84  # 84.7-86.8 dB on lowpassed clips
     'mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956' = 90  # 91 dB (60 s), 90.8 on clip44
     'Karaoke_GaboxV1'                                     = 89  # 89.4-89.5 dB
+    'htdemucs_6s.th'                                      = 95  # quiet piano stem: 96.0-98.2 dB (clip44)
 }
 $ProbeRows = 8          # rows a sliced stage is probed with
 $SeparateTimeout = 900  # seconds per separate run
@@ -51,7 +52,7 @@ $Clip = (Resolve-Path $Clip).Path
 $LockPath = Join-Path $Root '.scratch\heavy.lock'
 $LockTag = "onboard $Model pid $PID"
 $Name = [IO.Path]::GetFileNameWithoutExtension($Model)
-if ([IO.Path]::GetExtension($Model) -notin '.ckpt', '.pth', '.bin') { $Name = $Model }
+if ([IO.Path]::GetExtension($Model) -notin '.ckpt', '.pth', '.bin', '.safetensors') { $Name = $Model }
 $Safe = $Name -replace '[^\w.-]', '_'
 $StateDir = Join-Path $Root ".scratch\onboard\$Safe"
 New-Item -ItemType Directory -Force $StateDir, (Join-Path $Root '.logs') | Out-Null
@@ -220,7 +221,9 @@ if ($detect.converter -eq 'convert.py' -and $Family -in 'MDX23C', 'SCNet', 'Band
 if ($Msst) {
     # Sabitori's default MDX-C overlap. The reference runs on CUDA (fp32, TF32 off), except the families with FFTs
     # inside the network, where cuFFT keeps DC/Nyquist imaginary parts torch CPU and Sabitori drop (see AGENTS.md).
-    $refDevice = if ($Family -in 'scnet_tran', 'scnet_masked', 'sc_former', 'scnet_roformer') { 'cpu' } else { 'cuda' }
+    # MSST scnet and mdx23c run on CPU as their UVR families do (see AGENTS.md).
+    # sub_roformer: its subband filter bank runs FFTs, and its float32 modulation phases round as torch CPU computes them.
+    $refDevice = if ($Family -in 'scnet', 'scnet_tran', 'scnet_masked', 'sc_former', 'scnet_roformer', 'mdx23c', 'sub_roformer') { 'cpu' } else { 'cuda' }
     $refArgs = @('--overlap', '2', '--device', $refDevice)
 }
 $refScript = Join-Path $Root "tools\golden\$($detect.reference)"
