@@ -24,8 +24,13 @@ from . import Plans
 
 # The stage pass feeding the exports runs on CPU too: on CUDA, cuFFT keeps the DC/Nyquist imaginary parts SCNet's
 # FFTs carry (~50 dB apart).
+GEOMETRY = "scnet"
 CPU_STAGE_PASS = True
 VERIFY_PLANS = True  # the composed graph's ORT CPU run takes ~15-25 s
+# DirectML's pool on the fused whole graph (manifest `poolFactor`): measured 10.4x its live peak (clip20,
+# model_scnet_ep_36_sdr_10.0891: vramPeak 7.59 GB = 0.77 GB base and weights + 10.4 x 653 MB; ep_54: 10.2x), far
+# over the planner's fused 3x.
+WHOLE_POOL_FACTOR = 12
 
 
 def _fusion_forward(self, x, skip=None):
@@ -159,4 +164,4 @@ def variants(tmp_dir, stages, trace_args, shapes):
             unroll_rnn_graph(os.path.join(tmp_dir, st.file), os.path.join(tmp_dir, st.webgpu_file))
     whole = Stage("model.onnx", None, ["spec"], ["spec_out"])
     compose_chain(tmp_dir, stages, [st.file for st in stages], shapes, None, None, whole.file, whole.inputs, whole.outputs)
-    return Plans([(["directml", "cpu"], True, [whole])])
+    return Plans([(["directml", "cpu"], True, [whole])], pool_factor=WHOLE_POOL_FACTOR)

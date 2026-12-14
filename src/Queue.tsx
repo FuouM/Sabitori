@@ -21,7 +21,8 @@ interface Progress {
   stage: string;
   done: number;
   total: number;
-  /** Model and role of the current step; carries over until the next `step` event. */
+  /** Model and role of the current step ("Main model: <name>"), shown on its own line; carries over until the next
+   * `step` event. */
   step?: string;
   /** `done`/`total` are bytes (a model download). */
   bytes?: boolean;
@@ -63,7 +64,8 @@ export function createQueue(modelName: (path: string) => string): Queue {
   });
 
   // Leaves on the draft (a store read lags its writes until the flush; a fresh row re-runs every reader of it).
-  const update = (id: number, stage: string, done: number, total: number, step?: string, bytes = false) =>
+  // `model`: the step line when no `step` event named one yet.
+  const update = (id: number, stage: string, done: number, total: number, step?: string, bytes = false, model?: string) =>
     setProgress((p) => {
       const row = (p[id] ??= { stage, done, total });
       row.stage = stage;
@@ -71,6 +73,7 @@ export function createQueue(modelName: (path: string) => string): Queue {
       row.total = total;
       row.bytes = bytes;
       if (step !== undefined) row.step = step;
+      else if (model !== undefined) row.step ??= model;
     });
 
   /** Feeds the row progress; call it with every `job` event. */
@@ -85,11 +88,12 @@ export function createQueue(modelName: (path: string) => string): Queue {
       case "engine": {
         const ev = e.event;
         if (ev.type === "step") update(e.file, "Running", 0, 0, `${STEP_LABELS[ev.role]}: ${modelName(ev.model)}`);
-        else if (ev.type === "loadingModel") update(e.file, `Loading ${modelName(ev.model)}`, 0, 0);
+        // Stage words stay short; the model's name is the step line, which wraps instead of clipping.
+        else if (ev.type === "loadingModel") update(e.file, "Loading model", 0, 0, undefined, false, modelName(ev.model));
         else if (ev.type === "decoding") update(e.file, "Decoding", 0, 0);
         else if (ev.type === "separating") update(e.file, "Separating", ev.done, ev.total);
         else if (ev.type === "writing") update(e.file, "Writing", 1, 1);
-        else if (ev.type === "downloading") update(e.file, `Downloading ${modelName(ev.model)}`, ev.done, ev.total, undefined, true);
+        else if (ev.type === "downloading") update(e.file, "Downloading model", ev.done, ev.total, undefined, true, modelName(ev.model));
         break;
       }
       case "fileDone":
@@ -165,7 +169,11 @@ export function QueueList(props: {
         <ListItem
           class="st-track"
           leading={<Icon name={it.state.kind === "queued" && q.snap.paused ? "pause-circle" : STATE_ICONS[it.state.kind]} />}
-          title={<div class="st-track-name" title={it.path}>{fileName(it.path)}</div>}
+          title={
+            <div class="st-track-name" title={it.path}>
+              {fileName(it.path)}
+            </div>
+          }
           selected={props.selected === it.id}
           onClick={() => props.onSelect(it.id)}
           body={<ItemBody item={it} progress={q.progress[it.id]} paused={q.snap.paused} />}
@@ -234,13 +242,20 @@ function ItemBody(props: { item: QueueItem; progress: Progress | undefined; paus
             const p = props.progress;
             const stage = p ? `${p.stage}${props.paused ? " · paused" : ""}` : "Starting";
             return (
-              <div class="st-item-progress" title={p?.step}>
-                <ProgressBar thin value={p && p.total > 0 ? p.done / p.total : undefined} aria-label={stage} />
-                <span class="ds-muted sw-tabular">
-                  {stage}
-                  {p && p.total > 0 ? (p.bytes ? ` ${formatBytes(p.done)} / ${formatBytes(p.total)}` : ` ${p.done}/${p.total}`) : ""}
-                </span>
-              </div>
+              <>
+                <div class="st-item-progress">
+                  <ProgressBar thin value={p && p.total > 0 ? p.done / p.total : undefined} aria-label={stage} />
+                  <span class="ds-muted sw-tabular">
+                    {stage}
+                    {p && p.total > 0 ? (p.bytes ? ` ${formatBytes(p.done)} / ${formatBytes(p.total)}` : ` ${p.done}/${p.total}`) : ""}
+                  </span>
+                </div>
+                <Show when={p?.step}>
+                  <div class="ds-muted st-wrap" title={p!.step}>
+                    {p!.step}
+                  </div>
+                </Show>
+              </>
             );
           }
           case "done":
@@ -257,7 +272,8 @@ function ItemBody(props: { item: QueueItem; progress: Progress | undefined; paus
             );
           case "failed":
             return (
-              <div class="st-error st-clip" title={s.message}>
+              <div class="st-error st-wrap" title={s.message}>
+                {s.gpu === "fault" ? "GPU locked · " : s.gpu === "unproven" ? "Not proven on this backend · " : ""}
                 {s.message}
               </div>
             );

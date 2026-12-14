@@ -38,6 +38,7 @@ use yojin::{
     guard::{Stopped, Stopper, Tripped},
     plan::DoesNotFit,
     runtime::{Backend, Runtime, SessionConfig},
+    safety::Policy,
 };
 
 /// The settings of a job; the files come from the queue.
@@ -140,7 +141,28 @@ pub enum JobEnd {
     Cancelled,
     /// The job could not run (e.g. not enough free memory to start); the items stay queued.
     /// `memory`: the memory guard refused or stopped it, or the model's plan does not fit the VRAM limit.
-    Failed { message: String, memory: bool },
+    /// `gpu`: GPU safety stopped it ([`GpuStop`]).
+    Failed { message: String, memory: bool, gpu: Option<GpuStop> },
+}
+
+/// Why GPU safety ([`sabitori_core::gpu_safety`]) stopped a job.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum GpuStop {
+    /// A lost GPU device, or GPU work locked after an earlier fault.
+    Fault,
+    /// A graph never proven on the backend.
+    Unproven,
+}
+
+impl GpuStop {
+    fn of(e: &anyhow::Error) -> Option<Self> {
+        if sabitori_core::gpu_safety::is_gpu_fault(e) {
+            Some(Self::Fault)
+        } else {
+            sabitori_core::gpu_safety::is_unproven(e).then_some(Self::Unproven)
+        }
+    }
 }
 
 pub type ItemId = usize;
@@ -159,6 +181,8 @@ pub enum ItemState {
         /// The memory guard stopped it (VRAM over the job limit, or RAM/commit under the floor; the queue
         /// pauses), or the model's plan does not fit the job's VRAM limit ([`DoesNotFit`]).
         memory: bool,
+        /// GPU safety stopped it (the job ends: the next items would stop the same way).
+        gpu: Option<GpuStop>,
     },
     Cancelled,
 }
@@ -379,7 +403,7 @@ impl Jobs {
         if job.cpu_threads == 0 || job.batch == 0 {
             return Err("cpuThreads and batch must be at least 1".into());
         }
-        let engine_job = engine_job(&job);
+        let engine_job = engine_job(&job)?;
         engine_job.validate().map_err(|e| format!("{e:#}"))?;
         {
             let mut s = self.queue.lock();
@@ -423,7 +447,7 @@ impl Jobs {
                         }
                         end
                     }
-                    Err(_) => JobEnd::Failed { message: "separator lock poisoned".into(), memory: false },
+                    Err(_) => JobEnd::Failed { message: "separator lock poisoned".into(), memory: false, gpu: None },
                 };
                 // Release the running marker before announcing the end, so the UI can start the next job at once.
                 let mut s = queue.lock();
@@ -518,11 +542,23 @@ fn work(queue: &Queue, sink: &dyn Sink, separator: &mut Separator, job: &Job) ->
                 Some(id) if e.is::<Stopped>() => s.set(id, ItemState::Cancelled),
                 Some(id) => {
                     let tripped = e.is::<Tripped>();
-                    s.set(id, ItemState::Failed { message: format!("{e:#}"), memory: tripped || e.is::<DoesNotFit>() });
+                    let gpu = GpuStop::of(&e);
+                    let message = format!("{e:#}");
+                    s.set(id, ItemState::Failed { message: message.clone(), memory: tripped || e.is::<DoesNotFit>(), gpu });
                     // Memory ran short: wait for the user before loading the model again.
                     s.paused |= tripped;
+                    // GPU safety: every next item would stop the same way.
+                    if gpu.is_some() {
+                        end = Some(JobEnd::Failed { message, memory: false, gpu });
+                    }
                 }
-                None => end = Some(JobEnd::Failed { message: format!("{e:#}"), memory: e.is::<Tripped>() || e.is::<DoesNotFit>() }),
+                None => {
+                    end = Some(JobEnd::Failed {
+                        message: format!("{e:#}"),
+                        memory: e.is::<Tripped>() || e.is::<DoesNotFit>(),
+                        gpu: GpuStop::of(&e),
+                    })
+                }
             }
         }
         // A file the stopped queue separated but did not write runs again.
@@ -547,7 +583,7 @@ fn work(queue: &Queue, sink: &dyn Sink, separator: &mut Separator, job: &Job) ->
 }
 
 /// The engine's [`Job`] for a request.
-fn engine_job(job: &StartJob) -> Job {
+fn engine_job(job: &StartJob) -> Result<Job, String> {
     let mut session = SessionConfig::new(job.backend);
     // Only fails when the executable path is unknown; loads then run uncached.
     session.optimized_cache = sabitori_core::catalog::ort_cache_dir().ok();
@@ -555,7 +591,8 @@ fn engine_job(job: &StartJob) -> Job {
     session.cpu_threads = job.cpu_threads;
     session.dml_graph_fusion = job.dml_graph_fusion;
     session.webgpu_vulkan = job.webgpu_vulkan;
-    Job {
+    session.safety = Some(sabitori_core::gpu_safety::safety(Policy::Proven).map_err(|e| format!("{e:#}"))?);
+    Ok(Job {
         recipe: job.recipe.clone(),
         chain: job.chain.clone(),
         options: ModelOptions {
@@ -577,7 +614,7 @@ fn engine_job(job: &StartJob) -> Job {
         out_dir: job.out_dir.clone(),
         session,
         vram_cap: job.vram_cap,
-    }
+    })
 }
 
 #[cfg(test)]

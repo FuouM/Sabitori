@@ -23,6 +23,7 @@ from sabiconv.stages import Stage, compose_chain
 
 from . import Plans
 
+GEOMETRY = "bandit"
 CPU_STAGE_PASS = False
 VERIFY_PLANS = True  # the composed graph's ORT CPU run takes ~15-25 s
 

@@ -27,6 +27,7 @@ import urllib.error
 import urllib.request
 
 from sabiconv.cli import default_models_dir, export_dir_name, log
+from sabiconv.manifest import MDXC_FORMATS, mdxc_format
 from sabiconv.uvr import secondary_stem
 
 REPO = "FuouM/Sabitori_UVR"
@@ -34,9 +35,12 @@ HUB_URL = f"https://huggingface.co/{REPO}/resolve/main"  # SABITORI_HUB_URL over
 MODELS_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hf", "models.json")
 INDEX_FORMAT = 1
 FAMILIES = ("mdxNet", "mdxC", "vr", "apollo")  # catalog::Family order
-FAMILY_TITLES = {"mdxNet": "MDX-Net", "mdxC": "MDX-C (Roformer, SCNet, MDX23C, Bandit)", "vr": "VR Architecture",
+FAMILY_TITLES = {"mdxNet": "MDX-Net",
+                 "mdxC": "MDX-C (Roformer, SCNet, MDX23C, Bandit; MSST: BS-Conformer, BS-Mamba2, DTTNet, SCNet "
+                         "variants, Segmentation Models, Swin UperNet)",
+                 "vr": "VR Architecture",
                  "apollo": "Apollo (restoration)"}
-FORMATS = {"mdxNet": 1, "mdxC": 3, "vr": 2, "apollo": 3}  # current manifest format per family
+FORMATS = {"mdxNet": (1,), "mdxC": MDXC_FORMATS, "vr": (2,), "apollo": (3,)}  # manifest formats read per family
 MDX_PARAMS = ("mdx_n_fft_scale_set", "mdx_dim_f_set", "mdx_dim_t_set", "compensate", "primary_stem")
 SKIP = (".ortcache",)
 BLOCK = 1 << 24  # sha256 read size (16 MiB)
@@ -94,8 +98,11 @@ def read_export(path, credits, cli):
     family = family_of(m)
     if family is None:
         raise ValueError("manifest names no family")
-    if m.get("format") != FORMATS[family]:
+    if m.get("format") not in FORMATS[family]:
         raise ValueError(f"{family} manifest format {m.get('format')}, current is {FORMATS[family]}: convert it again")
+    if family == "mdxC" and m["format"] < mdxc_format(m):
+        raise ValueError(f"manifest format {m['format']} but it uses format-{mdxc_format(m)} fields (older Sabitori "
+                         "would ignore them): convert it again")
     if not isinstance(m.get("uvrData"), dict):
         raise ValueError("manifest has no uvrData: convert it again")
     if family == "mdxNet" and (missing := [k for k in MDX_PARAMS if k not in m["uvrData"]]):

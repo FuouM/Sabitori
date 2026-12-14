@@ -436,6 +436,200 @@
       "license": "none stated",
       "licenseUrl": null,
       "note": "Fine-tuned from Apollo (CC-BY-SA-4.0); the link is a repost, not an official release by Lew."
+    },
+    "model_bs_polarformer_float16.ckpt": {
+      "family": "mdxC",
+      "hash": "50f8562254004572286dddd74504e8f6",
+      "author": "ZFTurbo (BS PolarFormer: BS-Roformer with PoPE)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.20",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "bs_roformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.20/model_bs_polarformer_float16.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.20/model_bs_polarformer_float16.ckpt"
+      }
+    },
+    "fused_model_bs_conformer_sdr_9.18.ckpt": {
+      "family": "mdxC",
+      "hash": "d55d398f442b7a1c7eaa9d4ef96c83bb",
+      "author": "ZFTurbo",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.18",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "bs_conformer",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.18/config_musdb18_bs_conformer_infer.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.18/fused_model_bs_conformer_sdr_9.18.ckpt"
+      }
+    },
+    "bs_mamba2_vocals.ckpt": {
+      "family": "mdxC",
+      "hash": "c358189498bdc6dff48f8228213ec551",
+      "author": "ZFTurbo (BS-Mamba2)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.19",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "bs_mamba2",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.19/config_bs_mamba2_vocals.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.19/bs_mamba2_vocals.ckpt"
+      }
+    },
+    "model_scnet_tran_sdr_8.9272.ckpt": {
+      "family": "mdxC",
+      "hash": "06f506b99aa1a62eae87b898bbf89e83",
+      "author": "ZFTurbo (SCNet by starrytong)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.14",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "scnet_tran",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.14/config_musdb18_scnet_tran.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.14/model_scnet_tran_sdr_8.9272.ckpt"
+      }
+    },
+    "model_scnet_masked_ep_156_sdr_8.8149.ckpt": {
+      "family": "mdxC",
+      "hash": "2ef99522cfea19e5e6af4f8cae4f7662",
+      "author": "ZFTurbo (SCNet by starrytong)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.16",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "scnet_masked",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.16/config_musdb18_scnet_small.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.16/model_scnet_masked_ep_156_sdr_8.8149.ckpt"
+      }
+    },
+    "model_scnet_masked_ep_111_sdr_9.8286.ckpt": {
+      "family": "mdxC",
+      "hash": "f7defdc8b8580f6035bd2506b5d9d954",
+      "author": "ZFTurbo (SCNet by starrytong)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.17",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "scnet_masked",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.17/config_musdb18_scnet_xl_ihf.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.17/model_scnet_masked_ep_111_sdr_9.8286.ckpt"
+      }
+    },
+    "dttnet_vocalsg32_ep4082_fix.ckpt": {
+      "family": "mdxC",
+      "hash": "7cc4a7048b076319ed988e8b94ab87ce",
+      "author": "DTTNet: Junyu Chen et al. (junyuchen-cjy); checkpoint converted by ZFTurbo",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.22",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The DTTNet code is Apache-2.0 and the MSST code MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "dttnet",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.22/config_DTTNet_vocals.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.22/dttnet_vocalsg32_ep4082_fix.ckpt"
+      }
+    },
+    "dttnet_bassg32_ep2935_fix.ckpt": {
+      "family": "mdxC",
+      "hash": "e9fb43e694f8f146438f76feb15d3346",
+      "author": "DTTNet: Junyu Chen et al. (junyuchen-cjy); checkpoint converted by ZFTurbo",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.22",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The DTTNet code is Apache-2.0 and the MSST code MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "dttnet",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.22/config_DTTNet_bass.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.22/dttnet_bassg32_ep2935_fix.ckpt"
+      }
+    },
+    "dttnet_drumsg32_ep1612_fix.ckpt": {
+      "family": "mdxC",
+      "hash": "927cf934781ad3a94ebb3b0e9a647872",
+      "author": "DTTNet: Junyu Chen et al. (junyuchen-cjy); checkpoint converted by ZFTurbo",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.22",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The DTTNet code is Apache-2.0 and the MSST code MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "dttnet",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.22/config_DTTNet_drums.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.22/dttnet_drumsg32_ep1612_fix.ckpt"
+      }
+    },
+    "dttnet_otherg32_ep3605_fix.ckpt": {
+      "family": "mdxC",
+      "hash": "7e61e42ed618f7503f9388fe66a9be32",
+      "author": "DTTNet: Junyu Chen et al. (junyuchen-cjy); checkpoint converted by ZFTurbo",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.22",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The DTTNet code is Apache-2.0 and the MSST code MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "dttnet",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.22/config_DTTNet_other.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.22/dttnet_otherg32_ep3605_fix.ckpt"
+      }
+    },
+    "scformer_fp16_musdb_only_sdr_9.0584.ckpt": {
+      "family": "mdxC",
+      "hash": "f4b14d2cbf4579b991471667eaa0a14a",
+      "author": "ZFTurbo (SC-Former)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.24",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.24",
+      "msst": {
+        "modelType": "sc_former",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.24/scformer_fp16_musdb_only_sdr_9.0584.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.24/scformer_fp16_musdb_only_sdr_9.0584.ckpt"
+      }
+    },
+    "scformer_fp16_musdb_moises_sdr_9.3759.ckpt": {
+      "family": "mdxC",
+      "hash": "f57f788b284effbc82c4d642e493e578",
+      "author": "ZFTurbo (SC-Former)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.24",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.24",
+      "msst": {
+        "modelType": "sc_former",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.24/scformer_fp16_musdb_moises_sdr_9.3759.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.24/scformer_fp16_musdb_moises_sdr_9.3759.ckpt"
+      }
+    },
+    "model_vocals_segm_models_sdr_9.77.ckpt": {
+      "family": "mdxC",
+      "hash": "408fb0e2494b67d0db770ec3d4772447",
+      "author": "ZFTurbo (Segm Models, MaxViT-Large U-Net)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.0",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "segm_models",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.0/config_vocals_segm_models.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.0/model_vocals_segm_models_sdr_9.77.ckpt"
+      }
+    },
+    "model_swin_upernet_ep_56_sdr_10.6703.ckpt": {
+      "family": "mdxC",
+      "hash": "b03342420fee1d9fa478757c14a155c9",
+      "author": "ZFTurbo (Swin UperNet)",
+      "sourceUrl": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.2",
+      "license": "none stated",
+      "licenseUrl": null,
+      "note": "The MSST code is MIT; no license is stated for the weights.",
+      "msst": {
+        "modelType": "swin_upernet",
+        "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.2/config_vocals_swin_upernet.yaml",
+        "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.2/model_swin_upernet_ep_56_sdr_10.6703.ckpt"
+      }
     }
   }
 }

@@ -3,7 +3,8 @@
 //! models dir.
 //!
 //! A download takes the files a selection names (all of them, or those one backend reads:
-//! [`HubFile::backends`]) plus `manifest.json`. An export that is not installed downloads into
+//! [`HubFile::backends`]) plus `manifest.json` and, when the export has one, its shipped GPU proofs
+//! (`gpu-proofs.json`, refreshed whenever it differs from the index's). An export that is not installed downloads into
 //! `<models dir>/<dir>.partial/` (a partial file resumes with an HTTP `Range` request when the
 //! server answers 206), every file is checked against the index's size and sha256, then the folder
 //! is renamed to `<dir>`, replacing an older one. An installed export (its manifest is the
@@ -28,7 +29,7 @@ use sha2::{Digest, Sha256};
 use ureq::Agent;
 use yojin::runtime::Backend;
 
-use crate::{apollo, catalog::Family, mdxc::MANIFEST, vr};
+use crate::{apollo, catalog::Family, gpu_safety::PROOFS, mdxc::MANIFEST, vr};
 
 /// Environment variable replacing [`DEFAULT_HUB_URL`] (tests point it at a local server).
 pub const HUB_URL_ENV: &str = "SABITORI_HUB_URL";
@@ -331,8 +332,8 @@ impl Hub {
         let files: Vec<&HubFile> = export
             .files
             .iter()
-            .filter(|f| f.path == MANIFEST || select(f))
-            .filter(|f| !in_place || !target.join(&f.path).is_file())
+            .filter(|f| f.path == MANIFEST || f.path == PROOFS || select(f))
+            .filter(|f| !in_place || !target.join(&f.path).is_file() || (f.path == PROOFS && !same_sha(&target.join(&f.path), &f.sha256)))
             .collect();
         let partial = models_dir.join(format!("{}.partial", export.dir));
         let root = if in_place { &target } else { &partial };
@@ -496,13 +497,7 @@ impl Fetcher {
     pub fn fetch(&self, dir: &Path, files: &[String], progress: impl FnMut(Progress), cancel: &dyn Fn() -> bool) -> Result<()> {
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let models_dir = dir.parent().with_context(|| format!("{} has no parent folder", dir.display()))?;
-        let index = {
-            let mut cached = self.index.lock().map_err(|_| anyhow::anyhow!("hub index lock poisoned"))?;
-            match &*cached {
-                Some(i) => i.clone(),
-                None => cached.insert(Arc::new(self.hub.fetch_index()?)).clone(),
-            }
-        };
+        let index = self.index()?;
         let export = index.models.iter().find_map(|m| m.exports.iter().find(|e| e.dir == name)).with_context(|| {
             format!("{name}: {} missing, and the hub has no export of that name: convert or download it again", files.join(", "))
         })?;
@@ -512,6 +507,31 @@ impl Fetcher {
             files.join(", ")
         );
         self.hub.download(export, models_dir, &|f| files.contains(&f.path), progress, cancel)
+    }
+
+    /// Downloads the hub's `gpu-proofs.json` into the export in `dir` when the export is the
+    /// hub's (installed: its manifest is the index's) and the index lists one; `false` when it does
+    /// not (a local conversion, or no proofs published).
+    pub fn fetch_proofs(&self, dir: &Path, cancel: &dyn Fn() -> bool) -> Result<bool> {
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let models_dir = dir.parent().with_context(|| format!("{} has no parent folder", dir.display()))?;
+        let index = self.index().context("fetching the hub index for the export's GPU proofs")?;
+        let Some(export) = index.models.iter().find_map(|m| m.exports.iter().find(|e| e.dir == name)) else { return Ok(false) };
+        if !export.files.iter().any(|f| f.path == PROOFS) || !installed(export, models_dir) {
+            return Ok(false);
+        }
+        // In place: only the files the folder lacks or that changed (the proofs) are fetched.
+        self.hub.download(export, models_dir, &|_| false, |_| {}, cancel)?;
+        Ok(true)
+    }
+
+    /// The hub's index, fetched once.
+    fn index(&self) -> Result<Arc<Index>> {
+        let mut cached = self.index.lock().map_err(|_| anyhow::anyhow!("hub index lock poisoned"))?;
+        Ok(match &*cached {
+            Some(i) => i.clone(),
+            None => cached.insert(Arc::new(self.hub.fetch_index()?)).clone(),
+        })
     }
 }
 
@@ -556,8 +576,13 @@ fn check_export(e: &HubExport) -> Result<()> {
 /// Whether `<models_dir>/<dir>/manifest.json` exists and its sha256 is the index's.
 pub fn installed(export: &HubExport, models_dir: &Path) -> bool {
     let Some(manifest) = export.files.iter().find(|f| f.path == MANIFEST) else { return false };
+    same_sha(&models_dir.join(&export.dir).join(MANIFEST), &manifest.sha256)
+}
+
+/// Whether `path` exists and its sha256 is `sha256`.
+fn same_sha(path: &Path, sha256: &str) -> bool {
     let mut hasher = Sha256::new();
-    hash_file(&models_dir.join(&export.dir).join(MANIFEST), &mut hasher).is_ok() && hex(&hasher.finalize()) == manifest.sha256
+    hash_file(path, &mut hasher).is_ok() && hex(&hasher.finalize()) == sha256
 }
 
 /// Feeds the whole file to `hasher`, streamed.

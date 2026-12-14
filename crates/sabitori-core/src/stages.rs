@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use yojin::{
     guard::{MemoryGuard, gib},
     plan::{self, Factor},
-    runtime::{Backend, Runtime, SessionConfig, default_cpu_threads},
+    runtime::{Backend, Model, Runtime, SessionConfig, default_cpu_threads},
 };
 
 use crate::separate::profile;
@@ -269,6 +269,9 @@ pub struct Stage {
     /// Free dimensions pinned in this stage's session (static shapes for
     /// GPU EPs), e.g. `rows` at the slice height.
     pub dims: Vec<(String, i64)>,
+    /// `false`: DirectML graph fusion off for this stage's session, whatever
+    /// the session config says (`ManifestStage::directml_unfused`).
+    pub dml_graph_fusion: bool,
 }
 
 /// A tensor one stage wrote for later stages.
@@ -342,7 +345,7 @@ pub struct Runner {
     family: &'static str,
     stages: Vec<Stage>,
     /// One session per stage.
-    sessions: Vec<Session>,
+    sessions: Vec<Model>,
     /// Per stage: the tensors it is the last reader of, released after it runs.
     release_after: Vec<Vec<String>>,
     /// The WebGPU device's memory ([`Runtime::device_memory`]) when some
@@ -356,7 +359,8 @@ pub struct Runner {
 }
 
 impl Runner {
-    /// Loads every stage of `dir` with `cfg` plus the stage's pinned dims, on
+    /// Loads every stage of `dir` with `cfg` plus the stage's pinned dims and
+    /// the export's shipped GPU proofs ([`crate::gpu_safety::for_export`]), on
     /// half the CPU threads at once ([`Runtime::sessions`]); `guard` is checked
     /// after each session, so a load that trips it stops the loads not yet
     /// started. `check` then sees each session in order (shape checks).
@@ -380,10 +384,12 @@ impl Runner {
         keep: &[&str],
         mut check: impl FnMut(&Stage, &Session) -> Result<()>,
     ) -> Result<Self> {
+        let cfg = &crate::gpu_safety::for_export(cfg, dir)?;
         let models: Vec<_> = stages
             .iter()
             .map(|stage| {
                 let mut stage_cfg = cfg.clone();
+                stage_cfg.dml_graph_fusion &= stage.dml_graph_fusion;
                 stage_cfg.dimension_overrides.retain(|(n, _)| !stage.dims.iter().any(|(d, _)| d == n));
                 stage_cfg.dimension_overrides.extend(stage.dims.iter().cloned());
                 (dir.join(&stage.graph), stage_cfg)
@@ -512,7 +518,7 @@ impl Runner {
 /// `on_device` stay there (I/O binding) and the rest come back to the host.
 #[allow(clippy::too_many_arguments)]
 fn run_whole(
-    session: &mut Session,
+    session: &mut Model,
     inputs: &[(&str, Input)],
     outputs: &[String],
     on_device: &[bool],
@@ -540,7 +546,7 @@ fn run_whole(
             for (name, &d) in outputs.iter().zip(on_device) {
                 bind.bind_output_to_device(name.as_str(), if d { device } else { &host })?;
             }
-            let mut values = session.run_binding_with_options(&bind, run)?;
+            let mut values = session.run_binding(&bind, run)?;
             drop(span);
             let mut out_span = profile::span("ort.out");
             for (name, &d) in outputs.iter().zip(on_device) {
@@ -560,7 +566,7 @@ fn run_whole(
                     },
                 ));
             }
-            let values = session.run_with_options(feeds, run)?;
+            let values = session.run(feeds, run)?;
             drop(span);
             let mut out_span = profile::span("ort.out");
             for name in outputs {
@@ -587,7 +593,7 @@ fn host_data(value: &DynValue, spare: &mut Vec<Vec<f32>>, span: &mut profile::Sp
 /// and spare buffers.
 #[allow(clippy::too_many_arguments)]
 fn run_sliced(
-    session: &mut Session,
+    session: &mut Model,
     inputs: &[(&str, &[i64], &[f32])],
     outputs: &[String],
     sr: &StageRows,
@@ -623,7 +629,7 @@ fn run_sliced(
             span.bytes(size_of_val(rows));
             feeds.push((*name, TensorRef::from_array_view((s, rows))?));
         }
-        let values = session.run_with_options(feeds, run)?;
+        let values = session.run(feeds, run)?;
         drop(span);
         let mut out_span = profile::span("ort.out");
         for ((j, name), &axis) in outputs.iter().enumerate().zip(&out_axes) {

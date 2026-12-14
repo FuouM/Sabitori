@@ -20,6 +20,8 @@ import {
   type Backend,
   fileName,
   isMultiStem,
+  compareOutputGroups,
+  outputGroup,
   stemSummary,
   type JobEvent,
   type OutputFormat,
@@ -28,10 +30,12 @@ import {
   type SystemInfo,
   type CatalogModel,
   type ModelsLocation,
+  type GpuSafetyInfo,
 } from "./api";
 import { sw, swSignals } from "./theme";
 import { ManageModels } from "./ManageModels";
 import { Update } from "./Update";
+import { faultText, GpuSafety } from "./GpuSafety";
 import { downloadApi, type HubIndex } from "./downloadApi";
 import { Models } from "./Models";
 import { createQueue, QueueList } from "./Queue";
@@ -184,6 +188,16 @@ export function App(props: { saved: LoadedSettings }) {
   const [plan, setPlan] = createSignal<{ bound: number; budget: number; runsPerChunk: number } | null>(null);
   /** Why the memory guard refused the last job (`failed` with `memory`). */
   const [jobTrip, setJobTrip] = createSignal<string | null>(null);
+  /** GPU safety: the ledger's lockout (or this session's lost device), and why the last job stopped for it. */
+  const [gpuLock, setGpuLock] = createSignal<string | null>(null);
+  const [gpuStop, setGpuStop] = createSignal<string | null>(null);
+  const [gpuSafetyOpen, setGpuSafetyOpen] = createSignal(false);
+  const onGpuSafety = (i: GpuSafetyInfo) => {
+    const f = i.restart ?? i.ledger.lockout;
+    setGpuLock(f ? `${i.restart ? "Restart needed: " : ""}${faultText(f)}` : null);
+    if (!f) setGpuStop(null);
+  };
+  api.gpuSafety().then(onGpuSafety, () => {});
   const [selectedItem, setSelectedItem] = createSignal<number | null>(null);
   const [dragging, setDragging] = createSignal(false);
   const [importOpen, setImportOpen] = createSignal(false);
@@ -327,38 +341,42 @@ export function App(props: { saved: LoadedSettings }) {
     for (const m of hub()?.models ?? []) for (const e of m.exports) if (e.dir === dir) return e;
     return undefined;
   };
-  /** Per family (the catalog is sorted by family, then name): the models folder's models and the hub's models not
-   * downloaded yet; each entry names what it writes. */
-  const familyModels = createMemo(() => {
-    const byFamily = new Map<string, { ready: GroupedOption[]; hub: GroupedOption[] }>(Object.values(FAMILY_LABELS).map((l) => [l, { ready: [], hub: [] }]));
+  /** Per output type (`outputGroup`, in list order; the catalog is sorted by family, then name): the models folder's
+   * models and the hub's models not downloaded yet; each entry names what it writes and its family. */
+  const typeModels = createMemo(() => {
+    const byType = new Map<string, { ready: GroupedOption[]; hub: GroupedOption[] }>();
+    const at = (type: string) => byType.get(type) ?? byType.set(type, { ready: [], hub: [] }).get(type)!;
     for (const m of readyModels()) {
       const stems = m.family === "apollo" ? "restores audio" : stemSummary(m.outputs);
-      byFamily.get(FAMILY_LABELS[m.family])!.ready.push({ value: m.runPath!, label: `${m.name} · ${stems}`, title: `${m.file}\nWrites: ${stems}` });
+      const kind = m.converted[0]?.modelType || FAMILY_LABELS[m.family];
+      at(outputGroup(m.family, m.outputs)).ready.push({ value: m.runPath!, label: m.name, detail: `${stems} · ${kind}`, title: `${m.name}\n${m.file} (${kind})\nWrites: ${stems}` });
     }
     for (const { model: m, export: e } of hubOnly()) {
       const stems = m.family === "apollo" ? "restores audio" : stemSummary(m.stems);
+      const kind = m.modelType || FAMILY_LABELS[m.family];
       const size = formatBytes(e.sizes[settings.backend]);
-      byFamily.get(FAMILY_LABELS[m.family])!.hub.push({
+      at(outputGroup(m.family, m.stems)).hub.push({
         value: `${HUB_PREFIX}${e.dir}`,
-        label: `${m.name} · ${stems} · ${size}`,
-        title: `${m.source.file} by ${m.author} (license: ${m.license})\nWrites: ${stems}\nNot downloaded: picking it fetches its manifest; its first job downloads up to ${size} for ${settings.backend}.`,
+        label: m.name,
+        detail: `${stems} · ${kind} · ${size}`,
+        title: `${m.name}\n${m.source.file} (${kind}) by ${m.author} (license: ${m.license})\nWrites: ${stems}\nNot downloaded: picking it fetches its manifest; its first job downloads up to ${size} for ${settings.backend}.`,
       });
     }
-    return [...byFamily].filter(([, f]) => f.ready.length + f.hub.length > 0).map(([label, f]) => ({ label, ...f }));
+    return [...byType].sort(([a], [b]) => compareOutputGroups(a, b)).map(([label, f]) => ({ label, ...f }));
   });
-  /** Every family's models, downloaded first (the tiered picker's families). */
-  const modelGroups = createMemo<OptionGroup[]>(() => familyModels().map((f) => ({ label: f.label, options: [...f.ready, ...f.hub] })));
-  /** The model picker's sections: downloaded and not downloaded, each by family; `family` keeps one family, unlabelled. */
-  function modelSections(family?: string): PickerSection[] {
-    const fams = family === undefined ? familyModels() : familyModels().filter((f) => f.label === family);
-    const label = (l: string) => (family === undefined ? l : "");
+  /** Every output type's models, downloaded first (the tiered picker's types). */
+  const modelGroups = createMemo<OptionGroup[]>(() => typeModels().map((f) => ({ label: f.label, options: [...f.ready, ...f.hub] })));
+  /** The model picker's sections: downloaded and not downloaded, each by output type; `type` keeps one type, unlabelled. */
+  function modelSections(type?: string): PickerSection[] {
+    const types = type === undefined ? typeModels() : typeModels().filter((f) => f.label === type);
+    const label = (l: string) => (type === undefined ? l : "");
     return [
-      { label: "Downloaded", groups: fams.map((f) => ({ label: label(f.label), options: f.ready })).filter((g) => g.options.length > 0) },
-      { label: "Not downloaded", groups: fams.map((f) => ({ label: label(f.label), options: f.hub })).filter((g) => g.options.length > 0) },
+      { label: "Downloaded", groups: types.map((f) => ({ label: label(f.label), options: f.ready })).filter((g) => g.options.length > 0) },
+      { label: "Not downloaded", groups: types.map((f) => ({ label: label(f.label), options: f.hub })).filter((g) => g.options.length > 0) },
     ];
   }
-  /** Tiered picker: the selected model's family group (its models), and the families to pick from. */
-  const familyGroup = () => modelGroups().find((g) => g.label === (selected() ? FAMILY_LABELS[selected()!.family] : undefined)) ?? modelGroups()[0];
+  /** Tiered picker: the selected model's output-type group (its models), and the types to pick from. */
+  const typeGroup = () => modelGroups().find((g) => g.label === (selected() ? outputGroup(selected()!.family, selected()!.outputs) : undefined)) ?? modelGroups()[0];
   const resourceSummary = () => {
     const r = resources();
     return [
@@ -472,6 +490,7 @@ export function App(props: { saved: LoadedSettings }) {
     setPeak(null);
     setPlan(null);
     setJobTrip(null);
+    setGpuStop(null);
     const res = resources();
     queue.begin(only);
     // Before the call: the job's own events (a start refused on memory, a quick `done`) can arrive before it returns.
@@ -535,9 +554,19 @@ export function App(props: { saved: LoadedSettings }) {
         setStatus("Cancelled; the remaining files stay queued.");
         break;
       case "failed":
-        setStatus(e.memory ? "Stopped on memory." : "Failed.");
+        setStatus(
+          e.gpu === "fault"
+            ? "Stopped: GPU work is locked (Models › GPU safety…)."
+            : e.gpu === "unproven"
+              ? "Stopped: the model never ran on this backend; use another backend or CPU."
+              : e.memory
+                ? "Stopped on memory."
+                : "Failed.",
+        );
         setError(e.message);
         if (e.memory) setJobTrip(e.message);
+        if (e.gpu) setGpuStop(e.message);
+        if (e.gpu === "fault") api.gpuSafety().then(onGpuSafety, () => {});
         break;
     }
   }
@@ -625,6 +654,8 @@ export function App(props: { saved: LoadedSettings }) {
                 : []),
               { label: "Rescan models", action: rescan, disabled: busy() },
               { label: "Unload model", action: () => void api.unloadModel().catch((e) => setError(errorText(e))), disabled: busy() },
+              "separator",
+              { label: gpuLock() ? "GPU safety… (locked)" : "GPU safety…", action: () => setGpuSafetyOpen(true) },
             ],
           },
           {
@@ -633,7 +664,7 @@ export function App(props: { saved: LoadedSettings }) {
               { label: "Refresh devices", action: () => void refresh(infoResult) },
               "separator",
               { label: "Model list: one list", checked: settings.modelPicker === "flat", action: () => update({ modelPicker: "flat" }) },
-              { label: "Model list: family, then model", checked: settings.modelPicker === "tiered", action: () => update({ modelPicker: "tiered" }) },
+              { label: "Model list: output type, then model", checked: settings.modelPicker === "tiered", action: () => update({ modelPicker: "tiered" }) },
               "separator",
               ...Object.entries(sw.themes).map(([id, def]) => ({
                 label: `${def.label} theme`,
@@ -719,14 +750,14 @@ export function App(props: { saved: LoadedSettings }) {
             >
               <Select
                 class="st-family"
-                aria-label="Model family"
-                title="Model family"
-                value={familyGroup()?.label ?? ""}
+                aria-label="Output type"
+                title="What the models write"
+                value={typeGroup()?.label ?? ""}
                 options={modelGroups().map((g) => ({ value: g.label, label: `${g.label} (${g.options.length})` }))}
                 disabled={busy() || installing() !== null}
-                // A family's first model (a downloaded one when there is one); the model select then lists that family.
-                onChange={(family) => {
-                  const options = modelGroups().find((g) => g.label === family)?.options ?? [];
+                // A type's first model (a downloaded one when there is one); the model select then lists that type.
+                onChange={(type) => {
+                  const options = modelGroups().find((g) => g.label === type)?.options ?? [];
                   void pickModel((options.find((o) => !o.value.startsWith(HUB_PREFIX)) ?? options[0])?.value ?? "");
                 }}
               />
@@ -735,7 +766,7 @@ export function App(props: { saved: LoadedSettings }) {
                 aria-label="Model"
                 title={modelTitle()}
                 value={selected()?.runPath ?? ""}
-                sections={modelSections(familyGroup()?.label)}
+                sections={modelSections(typeGroup()?.label)}
                 placeholder="Pick a model"
                 disabled={busy() || installing() !== null}
                 onChange={(model) => void pickModel(model)}
@@ -1077,6 +1108,18 @@ export function App(props: { saved: LoadedSettings }) {
             <ProgressBar class="st-status-progress" value={queue.overall()} aria-label="Job progress" />
           </span>
         </Show>
+        <Show when={gpuLock() ?? gpuStop()}>
+          {(why) => (
+            <button
+              type="button"
+              class="daw-status-cell st-status-link st-error"
+              title={`${why()}\nModels › GPU safety…`}
+              onClick={() => setGpuSafetyOpen(true)}
+            >
+              {gpuLock() ? "GPU locked" : "GPU: not proven"}
+            </button>
+          )}
+        </Show>
         <Show when={meter()}>
           {(r) => (
             <span class="daw-status-cell">
@@ -1105,6 +1148,7 @@ export function App(props: { saved: LoadedSettings }) {
       </footer>
       <Models open={importOpen()} uvrDir={uvrDir()} jobBusy={busy()} onClose={() => setImportOpen(false)} onCatalogChanged={rescan} />
       <Update open={updateOpen()} jobBusy={busy()} onClose={() => setUpdateOpen(false)} />
+      <GpuSafety open={gpuSafetyOpen()} jobBusy={busy()} onClose={() => setGpuSafetyOpen(false)} onChanged={onGpuSafety} />
       <ManageModels
         open={manageOpen()}
         jobBusy={busy()}

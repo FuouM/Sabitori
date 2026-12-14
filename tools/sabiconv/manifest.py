@@ -4,6 +4,20 @@ import json
 import os
 import shutil
 
+# MDX-C/Apollo manifest formats Sabitori reads: 3, and 4 for an export that needs what format-3 readers (Sabitori
+# 0.1.1) do not know and would silently ignore: the `msst` block, a stage's `directmlUnfused` (ignored, the GPU
+# hangs) or the STFT's `center`/`padLeft`/`dropNyquist`/window `hannInterior` (ignored, wrong audio). Exports that
+# need none of it stay format 3, byte-identical.
+MDXC_FORMATS = (3, 4)
+
+
+def mdxc_format(m):
+    """The manifest format `m` (a manifest dict) needs: 4 when it uses a format-4 field, else 3."""
+    stft = m.get("stft", {})
+    new = ("msst" in m or any(s.get("directmlUnfused") for p in [m, *m.get("plans", [])] for s in p.get("stages", []))
+           or any(k in stft for k in ("center", "padLeft", "dropNyquist")) or stft.get("window") == "hannInterior")
+    return 4 if new else 3
+
 
 def stage_entry(out_dir, st):
     """Manifest entry of one stage."""
@@ -12,6 +26,8 @@ def stage_entry(out_dir, st):
         e["onnxWebgpu"] = st.webgpu_file
     if st.directml_file:
         e["onnxDirectml"] = st.directml_file
+    if st.directml_unfused:
+        e["directmlUnfused"] = True
     e["inputs"], e["outputs"] = st.inputs, st.outputs
     if st.rows:
         e["rows"] = {"size": st.rows[0], "axes": st.rows[1]}

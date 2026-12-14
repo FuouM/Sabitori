@@ -1,6 +1,7 @@
 /**
  * The model dropdown: a select-styled button opening a pop-up with a search field and the models in sections
- * (downloaded, not downloaded), each section by family. Arrow keys move, Enter picks, Escape closes.
+ * (downloaded, not downloaded), each section by output type. The search matches every word against the name, the
+ * detail, the tooltip, the group and the section. Arrow keys move, Enter picks, Escape closes.
  * TODO(soulwindow): move upstream as a searchable `Select` with sections and import it.
  */
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
@@ -9,6 +10,8 @@ import { ariaBool, Icon, InputField } from "soulwindow/solid";
 export interface GroupedOption<T extends string = string> {
   value: T;
   label: string;
+  /** Second, muted part of the row (stems, family, size); shortened first when the row is narrow. */
+  detail?: string;
   /** Tooltip of the option; the search reads it too. */
   title?: string;
 }
@@ -30,14 +33,24 @@ interface Row<T extends string> {
   index: number;
 }
 
-/** The pop-up's least width (px): model names are long. */
-const POP_MIN_WIDTH = 460;
+/** The pop-up's least width (px): model names and their stems are long. */
+const POP_MIN_WIDTH = 560;
 
-/** Every word of `query` appears in the option's label, tooltip or group. */
+/** Every word of `query` appears in the option's label, detail, tooltip or group. */
 function matches(o: GroupedOption, group: string, words: readonly string[]): boolean {
   if (words.length === 0) return true;
-  const text = `${o.label} ${o.title ?? ""} ${group}`.toLowerCase();
+  const text = searchText(`${o.label} ${o.detail ?? ""} ${o.title ?? ""} ${group}`);
   return words.every((w) => text.includes(w));
+}
+
+/** Lowercase, with `_` and `-` as spaces: "bs-roformer" finds "model_bs_roformer_ep_317". */
+export function searchText(s: string): string {
+  return s.toLowerCase().replace(/[_-]+/g, " ");
+}
+
+/** The words of a search query (`searchText`). */
+export function searchWords(query: string): string[] {
+  return searchText(query).split(/\s+/).filter(Boolean);
 }
 
 export function ModelPicker<T extends string = string>(props: {
@@ -66,7 +79,7 @@ export function ModelPicker<T extends string = string>(props: {
 
   /** The sections and groups left after the search, with each option's keyboard index. */
   const view = createMemo(() => {
-    const words = query().toLowerCase().split(/\s+/).filter(Boolean);
+    const words = searchWords(query());
     let index = 0;
     const flat: GroupedOption<T>[] = [];
     const sections = props.sections
@@ -212,6 +225,9 @@ export function ModelPicker<T extends string = string>(props: {
                                   </Show>
                                 </span>
                                 <span class="st-picker-label">{r.option.label}</span>
+                                <Show when={r.option.detail}>
+                                  <span class="st-picker-detail">{r.option.detail}</span>
+                                </Show>
                               </div>
                             )}
                           </For>

@@ -1,13 +1,14 @@
 /**
- * Models › Manage models: the hub's models by family with author, license, the size of what a backend runs and what
+ * Models › Manage models: the hub's models by output type with author, license, the size of what a backend runs and what
  * is on disk, plus the exports in the models folder the hub does not carry (imports). Downloads fetch the graphs one
  * backend runs (or every file); a model picked in the model list arrives by its manifest alone and its job fetches
  * the graphs its plan runs. Delete removes export folders.
  */
 import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from "solid-js";
 import { Banner, Button, ConfirmDeleteButton, EmptyState, GroupBox, Icon, IconText, InputField, ListItem, Loading as Spinner, Modal, ProgressBar, Select } from "soulwindow/solid";
-import { errorText, FAMILY_LABELS, fileName, formatBytes, type Backend, type CatalogModel, type Family } from "./api";
+import { compareOutputGroups, errorText, FAMILY_LABELS, fileName, formatBytes, outputGroup, stemSummary, type Backend, type CatalogModel, type Family } from "./api";
 import { downloadApi, type DownloadEvent, type HubExport, type HubIndex, type HubModel } from "./downloadApi";
+import { searchText, searchWords } from "./ModelPicker";
 
 /** VR's deverb/denoise chain window (`vr::DENOISER_WINDOW`): UVR-DeEcho-DeReverb and UVR-DeNoise-Lite carry a second export for it. */
 const CHAIN_WINDOW = 256;
@@ -35,6 +36,7 @@ interface LocalRow {
   name: string;
   family: Family;
   modelType: string;
+  stems: string[];
   bytes: number;
 }
 
@@ -62,15 +64,10 @@ function scopeBytes(e: HubExport, scope: Scope): { size: number; missing: number
   return scope === "all" ? { size: e.size, missing: e.missingTotal } : { size: e.sizes[scope], missing: e.missing[scope] };
 }
 
-/** The search's words (lowercase). */
-function words(query: string): string[] {
-  return query.toLowerCase().split(/\s+/).filter(Boolean);
-}
-
-/** Every word appears in one of `fields`. */
+/** Every word appears in one of `fields` (`searchText`). */
 function matches(ws: readonly string[], ...fields: (string | null | undefined)[]): boolean {
   if (ws.length === 0) return true;
-  const text = fields.filter((f) => f != null).join(" ").toLowerCase();
+  const text = searchText(fields.filter((f) => f != null).join(" "));
   return ws.every((w) => text.includes(w));
 }
 
@@ -120,7 +117,7 @@ export function ManageModels(props: ManageModelsProps) {
   const [current, setCurrent] = createSignal<{ index: number; count: number; name: string } | null>(null);
   const [result, setResult] = createSignal<Outcome | null>(null);
   const [query, setQuery] = createSignal("");
-  /** Collapsed groups (families, or LOCAL_GROUP); a search shows every group with a match open. */
+  /** Collapsed groups (output types, or LOCAL_GROUP); a search shows every group with a match open. */
   const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(new Set());
   /** Bytes the running download takes in all (its picked exports' missing bytes when it started). */
   const [plannedBytes, setPlannedBytes] = createSignal(0);
@@ -129,20 +126,25 @@ export function ManageModels(props: ManageModelsProps) {
   /** (time ms, bytes done) readings of the running download. */
   let samples: [number, number][] = [];
 
+  /** The hub's rows by output type (`outputGroup`), in list order. */
   const groups = createMemo(() => {
-    const by = new Map<Family, HubRow[]>();
-    for (const m of index()?.models ?? []) by.set(m.family, [...(by.get(m.family) ?? []), ...modelRows(m)]);
-    return [...by];
+    const by = new Map<string, HubRow[]>();
+    for (const m of index()?.models ?? []) {
+      const g = outputGroup(m.family, m.stems);
+      by.set(g, [...(by.get(g) ?? []), ...modelRows(m)]);
+    }
+    return [...by].sort(([a], [b]) => compareOutputGroups(a, b));
   });
   const hubRows = createMemo(() => groups().flatMap(([, r]) => r));
   /** The groups and rows the search leaves. */
   const shownGroups = createMemo(() => {
-    const ws = words(query());
+    const ws = searchWords(query());
     return groups()
-      .map(([family, rows]) => {
-        const label = FAMILY_LABELS[family];
-        const shown = rows.filter((r) => matches(ws, r.model.name, r.model.modelType, r.model.author, r.model.license, label, r.chain ? "chain deverb denoise" : undefined));
-        return { family, label, rows, shown };
+      .map(([label, rows]) => {
+        const shown = rows.filter((r) =>
+          matches(ws, r.model.name, r.model.modelType, r.model.author, r.model.license, FAMILY_LABELS[r.model.family], r.model.stems.join(" "), label, r.chain ? "chain deverb denoise" : undefined),
+        );
+        return { label, rows, shown };
       })
       .filter((g) => g.shown.length > 0);
   });
@@ -168,12 +170,12 @@ export function ManageModels(props: ManageModelsProps) {
       : props.catalog.flatMap((m) =>
           m.converted
             .filter((c) => !hubDirs().has(fileName(c.dir)))
-            .map((c) => ({ dir: fileName(c.dir), name: m.name, family: m.family, modelType: c.modelType, bytes: c.bytes })),
+            .map((c) => ({ dir: fileName(c.dir), name: m.name, family: m.family, modelType: c.modelType, stems: c.stems, bytes: c.bytes })),
         ),
   );
   const shownLocal = createMemo(() => {
-    const ws = words(query());
-    return localRows().filter((r) => matches(ws, r.name, r.modelType, r.dir, FAMILY_LABELS[r.family]));
+    const ws = searchWords(query());
+    return localRows().filter((r) => matches(ws, r.name, r.modelType, r.dir, FAMILY_LABELS[r.family], r.stems.join(" "), outputGroup(r.family, r.stems)));
   });
   const onDisk = createMemo(() => props.catalog.reduce((n, m) => n + m.converted.reduce((k, c) => k + c.bytes, 0), 0));
   const toDownload = createMemo(() => hubRows().filter((r) => picked().has(r.export.dir) && scopeBytes(r.export, scope()).missing > 0));
@@ -360,10 +362,20 @@ export function ManageModels(props: ManageModelsProps) {
   const hubItem = (r: HubRow) => (
     <ListItem
       leading={check(r.export.dir)}
-      title={<div>{r.chain ? `${r.model.name} · window ${r.export.variant} (deverb/denoise chain)` : r.model.name}</div>}
+      title={
+        <div class="st-clip" title={r.model.name}>
+          {r.chain ? `${r.model.name} · window ${r.export.variant} (deverb/denoise chain)` : r.model.name}
+        </div>
+      }
       body={
-        <div class="ds-muted">
-          {[r.model.modelType, `by ${r.model.author}`, `license: ${r.model.license}`, formatBytes(scopeBytes(r.export, scope()).size)].filter(Boolean).join(" · ")}
+        <div class="ds-muted st-clip">
+          {[
+            r.model.family === "apollo" ? "restores audio" : stemSummary(r.model.stems),
+            r.model.modelType ?? FAMILY_LABELS[r.model.family],
+            `by ${r.model.author}`,
+            `license: ${r.model.license}`,
+            formatBytes(scopeBytes(r.export, scope()).size),
+          ].join(" · ")}
         </div>
       }
       actions={hubStatus(r)}
@@ -472,10 +484,10 @@ export function ManageModels(props: ManageModelsProps) {
                   </span>
                 }
                 collapsible
-                collapsed={!isOpen(g.family)}
-                onToggle={() => toggleGroup(g.family)}
+                collapsed={!isOpen(g.label)}
+                onToggle={() => toggleGroup(g.label)}
               >
-                <Show when={isOpen(g.family)}>
+                <Show when={isOpen(g.label)}>
                   <For each={g.shown}>{(r) => hubItem(r)}</For>
                 </Show>
               </GroupBox>
@@ -494,8 +506,12 @@ export function ManageModels(props: ManageModelsProps) {
                   {(r) => (
                     <ListItem
                       leading={check(r.dir)}
-                      title={<div>{r.name}</div>}
-                      body={<div class="ds-muted">{[FAMILY_LABELS[r.family], r.modelType, r.dir].join(" · ")}</div>}
+                      title={
+                        <div class="st-clip" title={r.name}>
+                          {r.name}
+                        </div>
+                      }
+                      body={<div class="ds-muted st-clip">{[outputGroup(r.family, r.stems), FAMILY_LABELS[r.family], r.modelType, r.dir].join(" · ")}</div>}
                       actions={<span class="ds-muted">{formatBytes(r.bytes)}</span>}
                       selected={picked().has(r.dir)}
                       onClick={!running() ? () => toggle(r.dir) : undefined}

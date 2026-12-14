@@ -34,6 +34,7 @@ from models.bs_roformer import attend as attend_mod  # vendor/msst
 
 from . import Plans
 
+GEOMETRY = "roformer"
 CPU_STAGE_PASS = False
 # The whole-model graph's ORT CPU run holds a layer's activations on top of the converter's own memory (the RAM
 # watchdog stopped it at 10 GB): coarse plans run end to end only with --verify-plans.

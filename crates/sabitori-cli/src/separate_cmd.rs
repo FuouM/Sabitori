@@ -16,7 +16,7 @@ use sabitori_core::{
     apollo, audio,
     catalog::{self, CatalogModel, Family},
     encode::OutputFormat,
-    hub,
+    gpu_safety, hub,
     mdx::MdxOptions,
     recipe::{Chain, Deverb, DeverbStems, Ensemble, EnsembleStems, ModelOptions, Recipe, SecondaryModel, StemClass, VocalSplit},
     separate::{Event, FileResult, Inputs, Job, QueueEvent, Separator, StemChoice},
@@ -26,6 +26,7 @@ use serde::Serialize;
 use yojin::{
     guard::gib,
     runtime::{Backend, Runtime, SessionConfig, default_cpu_threads},
+    safety::Policy,
 };
 
 /// UVR's fixed chain models (`UVR.py` `DENOISER_MODEL_PATH`, `DEVERBER_MODEL_PATH`).
@@ -363,6 +364,7 @@ pub fn separate(json: bool, a: SeparateArgs) -> Result<bool> {
     session.cpu_threads = a.threads;
     session.dml_graph_fusion = !a.no_fusion;
     session.webgpu_vulkan = a.vulkan;
+    session.safety = Some(gpu_safety::safety(Policy::Proven)?);
     let job = Job {
         recipe: recipe.clone(),
         chain: chain.clone(),
@@ -419,6 +421,15 @@ pub fn separate(json: bool, a: SeparateArgs) -> Result<bool> {
             report(event, &mut last_pct.lock().expect("progress lock"))
         }
         QueueEvent::FileDone { result, .. } => results.lock().expect("results lock").push(result),
+    })
+    .map_err(|e| {
+        if gpu_safety::is_unproven(&e) {
+            e.context("prove each graph on this backend first: `sabitori-cli probe --prove <graph> --backend <backend>`, one graph per process (onboard.ps1 does this)")
+        } else if gpu_safety::is_gpu_fault(&e) {
+            e.context("GPU work stopped: see `sabitori-cli gpu-safety`")
+        } else {
+            e
+        }
     })?;
     let files = results.into_inner().expect("results lock");
     let vram_peak = Some(vram_peak.into_inner()).filter(|&p| p > 0);

@@ -32,6 +32,9 @@ class Stage:
         self.chunk = chunk
         self.webgpu_file = None  # R7: a second graph of this stage for the WebGPU backend
         self.directml_file = None  # R9: a second graph of this stage for the DirectML backend
+        # DirectML runs this stage unfused (manifest `directmlUnfused`): fused, PolarFormer's and BS-Mamba2's freq
+        # transformers hang the GPU
+        self.directml_unfused = False
 
 
 def live_after(chain, i):

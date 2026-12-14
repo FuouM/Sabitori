@@ -6,6 +6,7 @@ pub mod audio;
 pub mod catalog;
 pub mod encode;
 pub mod ensemble;
+pub mod gpu_safety;
 pub mod hub;
 pub mod mdx;
 pub mod mdxc;

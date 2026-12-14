@@ -161,6 +161,12 @@ Presets (G = whole GB of OS budget − headroom (a quarter of the budget, at lea
 - **Queue overlap.** Done: `Separator::run_queue` encodes file N on a writer thread while the model separates file N+1 (3 songs → MP3: 25.6 s vs ~31 s sequential).
 - **No WGPU↔DML buffer sharing.** wgpu DSP only pays off if CPU DSP dominates. This is why Phase 7 is gated by benchmarks.
 - **Linux and macOS are CI-only.** Distribution of the WebGPU plugin EP per OS is unverified [INFERENCE].
+- **GPU hangs (DirectML).** A graph can hang the GPU (driver TDR, `DXGI_ERROR_DEVICE_HUNG`, an MMU fault), and on some PCs only a reboot recovers. Guarded by `yojin::safety` (proof gate, fault lockout, adapter-reset sentinel; AGENTS.md). Found while porting MSST models, each with one guarded probe at a time:
+  - PolarFormer and BS-Mamba2 freq stages (row axis 1, the graph ending in a Transpose back to it): fused, DirectML hangs (12.9 s runs with two TDRs, or device hung); unfused they run in 1.5 / 3.4 ms. Keys-first attention did not help; the BS-Mamba2 bisect ran every prefix and the closing Transpose alone, so only the fused whole hangs. Fix: manifest stage `directmlUnfused` (DirectML runs that stage unfused in every plan).
+  - SC-Former freq stages (a negative-step Slice for the rotary pair swap, Softmax over the last axis, row axis 1): hang fused; fixed by a positive-step pair swap and rows-first freq stages (0.8 ms).
+  - A TDR can leave ORT reporting success (outputs finite): the sentinel D3D12 device's removed reason is the only sign. A proof recorded during such a run was dropped (`gpu-safety forget`).
+  - DirectML's pool on unfused or fused whole-model graphs can reach 6-10x their live peak (SCNet 10.4x, SC-Former 8.5x, BS-Mamba2 5.9x): manifests carry the measured `poolFactor`.
+- **Old readers and new manifest fields.** 0.1.1 ignores unknown manifest fields, so an export needing `directmlUnfused` or the SC-Former STFT fields would hang or sound wrong there: such exports are MDX-C manifest format 4, which 0.1.1 lists as stale.
 - **WebGPU CLI runs that never exit.** Resolved: the WebGPU plugin EP's telemetry upload at teardown left processes unkillable; `yojin::runtime::Runtime::new` turns ONNX Runtime telemetry off.
 - **Licensing.**
   - This repo is AGPL-3.0. UVR is MIT.

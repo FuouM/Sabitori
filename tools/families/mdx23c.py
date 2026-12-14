@@ -11,6 +11,7 @@ from sabiconv.stages import Stage
 
 from . import Plans
 
+GEOMETRY = "mdx23c"
 CPU_STAGE_PASS = False
 VERIFY_PLANS = False  # no coarse plans
 

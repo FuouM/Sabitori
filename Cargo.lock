@@ -5722,20 +5722,21 @@ dependencies = [
 
 [[package]]
 name = "yojin"
-version = "0.1.3"
-source = "git+https://github.com/FuouM/yojin?tag=v0.1.3#858c079b612c62c888dfbcfbb4045a3f97f50342"
+version = "0.1.4"
+source = "git+https://github.com/FuouM/yojin?tag=v0.1.4#fd3ddcfe2832bf1de642d816f8a829a006b988e1"
 dependencies = [
  "anyhow",
  "ort",
  "serde",
  "serde_json",
+ "sha2",
  "windows",
 ]
 
 [[package]]
 name = "yojin-build"
-version = "0.1.3"
-source = "git+https://github.com/FuouM/yojin?tag=v0.1.3#858c079b612c62c888dfbcfbb4045a3f97f50342"
+version = "0.1.4"
+source = "git+https://github.com/FuouM/yojin?tag=v0.1.4#fd3ddcfe2832bf1de642d816f8a829a006b988e1"
 
 [[package]]
 name = "yoke"

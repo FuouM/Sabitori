@@ -29,7 +29,7 @@ use crate::{
     audio::{MODEL_RATE, Stereo},
     separate::profile,
     stages::{self, Candidate, Part, Runner, Stage, StageMemory, StageRows, Tensors},
-    stft::{Pad, Stft, StftWork, Window},
+    stft::{Edges, Pad, Stft, StftWork, Window},
 };
 
 /// File the converters (`tools/convert*.py`) write next to each exported graph.
@@ -38,12 +38,21 @@ pub const MANIFEST: &str = "manifest.json";
 /// UVR's default "Overlap" for MDX23C/Roformer models.
 pub const DEFAULT_OVERLAP: usize = 2;
 
-/// [`Manifest::format`] this build reads; older exports list as stale.
-pub const FORMAT: u32 = 3;
+/// [`Manifest::format`]s this build reads; older exports list as stale. Format 4
+/// marks an export that needs fields format-3 readers (0.1.1) would ignore and
+/// then run wrong: the `msst` block, [`ManifestStage::directml_unfused`] (the GPU
+/// hangs without it) and the STFT's `center`, `padLeft`, `dropNyquist` and
+/// `hannInterior` window (wrong audio). Exports that need none stay format 3.
+pub const FORMATS: std::ops::RangeInclusive<u32> = 3..=4;
 
 /// `dir`'s `manifest.json` as JSON, once its `format` (and `family`, when given) match: an export of
 /// another family or an older format fails here with a message naming what to re-run.
-pub(crate) fn manifest_json(dir: &Path, family: Option<&str>, format: u32, redo: &str) -> Result<(PathBuf, serde_json::Value)> {
+pub(crate) fn manifest_json(
+    dir: &Path,
+    family: Option<&str>,
+    formats: std::ops::RangeInclusive<u32>,
+    redo: &str,
+) -> Result<(PathBuf, serde_json::Value)> {
     let path = dir.join(MANIFEST);
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let v: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -52,7 +61,11 @@ pub(crate) fn manifest_json(dir: &Path, family: Option<&str>, format: u32, redo:
         ensure!(have == Some(family), "{}: not a {family} export (family {have:?})", path.display());
     }
     let have = v.get("format").and_then(serde_json::Value::as_u64);
-    ensure!(have == Some(u64::from(format)), "{}: manifest format {have:?} (expected {format}); {redo}", path.display());
+    ensure!(
+        have.is_some_and(|f| formats.contains(&(f as u32))),
+        "{}: manifest format {have:?} (this build reads {formats:?}); {redo}",
+        path.display()
+    );
     Ok((path, v))
 }
 
@@ -129,6 +142,12 @@ pub struct ManifestStage {
     /// `memory` and `weights` apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onnx_directml: Option<String>,
+    /// `true`: DirectML runs this stage's graph with graph fusion off, in any
+    /// plan. Fused, the frequency transformers of PolarFormer and BS-Mamba2
+    /// (row axis 1, ending in a Transpose back to it) hang the GPU (device
+    /// removed, DXGI_ERROR_DEVICE_HUNG); unfused they run in milliseconds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directml_unfused: bool,
     /// Tensor names: the manifest `input` or an earlier stage's output.
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
@@ -163,7 +182,8 @@ impl ManifestStage {
 pub struct ManifestStft {
     pub n_fft: usize,
     pub hop: usize,
-    /// `"hann"` or `"rect"`.
+    /// `"hann"` (periodic), `"rect"` or `"hannInterior"` (MATLAB's
+    /// `hanning(n)`: `0.5 * (1 - cos(2π (k + 1) / (n + 1)))`, SC-Former).
     pub window: String,
     /// Forward scaled down, inverse scaled up by the [`normalization`](Self::normalization) factor.
     pub normalized: bool,
@@ -177,6 +197,19 @@ pub struct ManifestStft {
     /// `normalized=True`: `sqrt(sum w^2)`, Bandit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normalization: Option<String>,
+    /// `false`: `torch.stft(center=False)` frames after [`pad_left`](Self::pad_left)
+    /// zeros (`padMode` absent or `"constant"`); the iSTFT crops from there.
+    /// Absent: `true` (centred frames).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center: Option<bool>,
+    /// Zeros before the chunk with `center: false` (SC-Former: `nFft - hop`).
+    /// Absent: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_left: Option<usize>,
+    /// `true`: the graph's spectrogram has `nFft / 2` bins, the Nyquist bin
+    /// dropped (the iSTFT reads it as zero). Absent: `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_nyquist: Option<bool>,
 }
 
 impl ManifestStft {
@@ -186,14 +219,25 @@ impl ManifestStft {
         let window = match self.window.as_str() {
             "hann" => Window::Hann,
             "rect" => Window::Rect,
+            "hannInterior" => Window::HannInterior,
             w => bail!("unknown STFT window {w:?}"),
         };
-        let pad = match self.pad_mode.as_deref() {
-            None | Some("reflect") => Pad::Reflect,
-            Some("constant") => Pad::Zeros,
-            Some(p) => bail!("unknown STFT pad mode {p:?}"),
+        let edges = if self.center.unwrap_or(true) {
+            ensure!(self.pad_left.is_none(), "STFT padLeft needs center: false");
+            Edges::Centered(match self.pad_mode.as_deref() {
+                None | Some("reflect") => Pad::Reflect,
+                Some("constant") => Pad::Zeros,
+                Some(p) => bail!("unknown STFT pad mode {p:?}"),
+            })
+        } else {
+            ensure!(
+                matches!(self.pad_mode.as_deref(), None | Some("constant")),
+                "uncentred STFT frames pad with zeros, not {:?}",
+                self.pad_mode
+            );
+            Edges::Explicit { left: self.pad_left.unwrap_or(0) }
         };
-        let stft = Stft::with_window(self.n_fft, self.hop, pad, window);
+        let stft = Stft::with_layout(self.n_fft, self.hop, edges, window, !self.drop_nyquist.unwrap_or(false));
         let norm = match (self.normalized, self.normalization.as_deref()) {
             (false, _) => 1.0,
             (true, None | Some("frameLength")) => (self.n_fft as f32).sqrt(),
@@ -206,7 +250,7 @@ impl ManifestStft {
 
 impl Manifest {
     pub fn read(dir: &Path) -> Result<Self> {
-        let (path, v) = manifest_json(dir, None, FORMAT, "re-export it (tools/convert.py, tools/convert_apollo.py) or download it again")?;
+        let (path, v) = manifest_json(dir, None, FORMATS, "re-export it (tools/convert.py, tools/convert_apollo.py) or download it again")?;
         let m: Manifest = serde_json::from_value(v).with_context(|| format!("parsing {}", path.display()))?;
         ensure!(m.sample_rate == MODEL_RATE, "{}: sample rate {} (expected {MODEL_RATE})", path.display(), m.sample_rate);
         ensure!(!m.stems.is_empty(), "{}: no stems", path.display());
@@ -253,13 +297,13 @@ impl Plan {
                 let p = &m.plans[k];
                 Candidate {
                     parts: parts(&p.stages, backend),
-                    dml_fused: p.dml_graph_fusion,
+                    dml_fused: p.dml_graph_fusion && fused(&p.stages),
                     pool_factor: p.pool_factor,
                     cache_slices: true,
                 }
             })
             .collect();
-        candidates.push(Candidate { parts: parts(&m.stages, backend), dml_fused: true, pool_factor: None, cache_slices: true });
+        candidates.push(Candidate { parts: parts(&m.stages, backend), dml_fused: fused(&m.stages), pool_factor: None, cache_slices: true });
         let fit = stages::fit(&candidates, backend, budget)?;
         Ok(Self { coarse: coarse.get(fit.candidate).copied(), rows: fit.rows, estimate: fit.estimate })
     }
@@ -271,6 +315,12 @@ impl Plan {
             None => (&m.stages, true),
         }
     }
+}
+
+/// No stage of `stages` runs unfused on DirectML (an unfused one sets the
+/// planner's unfused pool factor for its plan).
+fn fused(stages: &[ManifestStage]) -> bool {
+    !stages.iter().any(|s| s.directml_unfused)
 }
 
 /// The planner's view of `stages` on `backend`.
@@ -312,7 +362,7 @@ impl MdxcModel {
         ensure!(frames == manifest.dim_t, "{}: chunk gives {frames} frames, graph takes {}", dir.display(), manifest.dim_t);
         // The iSTFT's `length` (the chunk) may reach half a frame past the last frame centre (Bandit: 264600 > 512 * 516).
         ensure!(
-            manifest.chunk <= stft.hop * (frames - 1) + stft.n_fft / 2,
+            manifest.chunk <= stft.inverse_len_max(frames),
             "{}: chunk {} is longer than its {frames} frames cover",
             dir.display(),
             manifest.chunk
@@ -336,6 +386,7 @@ impl MdxcModel {
                 slices: s.rows.clone().zip(*rows),
                 // Static slice height: GPU EPs get fixed shapes.
                 dims: rows.iter().map(|&r| ("rows".to_owned(), r as i64)).collect(),
+                dml_graph_fusion: !s.directml_unfused,
             })
             .collect();
         // The spectrogram in and the stems out, with a sliced stage's row axis
@@ -515,7 +566,8 @@ impl ChunkPass for Transform<'_> {
             for s in 0..stems {
                 for c in 0..2 {
                     let base = (s * 2 + c) * bins * frames;
-                    // `length = chunk`: SCNet's right padding dropped (`[..., :-p]`); Bandit's chunk runs past the last frame centre.
+                    // `length = chunk`: SCNet's right padding dropped (`[..., :-p]`); Bandit's chunk runs past the last frame centre;
+                    // SC-Former's left padding cropped (`y[..., pad_left:pad_left + length]`).
                     self.stft.inverse(frames, &mut w.stft, &mut w.wave, |t, b| {
                         for (f, v) in b.iter_mut().enumerate() {
                             let at = ((base + f * frames) + t) * 2;

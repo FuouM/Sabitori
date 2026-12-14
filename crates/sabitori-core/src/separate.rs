@@ -523,8 +523,10 @@ impl Separator {
         });
         drop(job_span);
         profile::report();
-        if memory.guard.check().is_err_and(|e| e.is::<yojin::guard::Tripped>()) {
-            // Free the model's GPU and host memory at once.
+        // A memory trip: free the model's GPU and host memory at once. A GPU fault: its device is gone.
+        if memory.guard.check().is_err_and(|e| e.is::<yojin::guard::Tripped>())
+            || outcome.as_ref().is_err_and(crate::gpu_safety::is_gpu_fault)
+        {
             self.model = None;
         }
         outcome
@@ -983,7 +985,15 @@ impl Separator {
 
     /// Fetches the graphs the model at `path` runs on `backend` within `budget` (the plan its load
     /// picks) when they are not in its folder. A cancel or memory trip stops the download.
+    /// On a GPU backend, a hub export installed without `gpu-proofs.json` gets the hub's.
     fn fetch_missing(&self, run: &mut FileRun, path: &Path, backend: Backend, budget: u64) -> Result<()> {
+        if backend != Backend::Cpu
+            && !path.join(crate::gpu_safety::PROOFS).is_file()
+            && let Some(fetcher) = &self.fetcher
+        {
+            let guard = &run.memory.guard;
+            fetcher.fetch_proofs(path, &|| guard.check().is_err()).map_err(|e| guard.explain(e))?;
+        }
         let missing = Fetcher::missing(path, &catalog::run_files(path, backend, budget)?);
         if missing.is_empty() {
             return Ok(());

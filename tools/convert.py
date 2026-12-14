@@ -34,6 +34,8 @@ R8 Roformer row stages, R9 Roformer DirectML attention).
 
 import argparse
 import copy
+import importlib
+import importlib.util
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -42,23 +44,34 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from sabiconv import guard, mdxc_uvr, uvr as uvr_mod
+from sabiconv import guard, mdxc_uvr, msst, uvr as uvr_mod
 from sabiconv.cli import (Phases, add_common_args, default_models_dir, existing_export, export_dir, log, partial_dir,
                           run_jobs, select_models)
 from sabiconv.graph import fold_graph
-from sabiconv.manifest import check_single_file, plan_entries, publish, stage_entry
+from sabiconv.manifest import MDXC_FORMATS, check_single_file, mdxc_format, plan_entries, publish, stage_entry
 from sabiconv.memory import Measured
 from sabiconv.mdxc_uvr import BANDIT, BS, BS2, MDX23C, MEL, SCNET
 from sabiconv.rewrites import export_rewrites
 from sabiconv.stages import chain_live, export_stage, trace_pass
 from sabiconv.verify import check_sdr, cpu_session, run_chain, sdr_db, verify_chunk
 
-from families import bandit, mdx23c, roformer, scnet
-
 CONVERTER_VERSION = "0.11.0"
-MANIFEST_FORMAT = 3
 VARIANT_ROWS = 4  # bands each R9 time-stage graph is checked on (bands are independent)
-FAMILIES = {BS: roformer, BS2: roformer, MEL: roformer, SCNET: scnet, MDX23C: mdx23c, BANDIT: bandit}
+# model type (UVR class, or MSST model_type for `--msst` checkpoints) -> module in `families/`, imported on first use
+FAMILIES = {BS: "roformer", BS2: "roformer", MEL: "roformer", SCNET: "scnet", MDX23C: "mdx23c", BANDIT: "bandit",
+            "bs_roformer": "roformer_msst", "bs_conformer": "roformer_msst", "bs_mamba2": "bs_mamba2",
+            "scnet_tran": "scnet_msst", "scnet_masked": "scnet_msst", "dttnet": "dttnet",
+            "segm_models": "spec_unet", "swin_upernet": "spec_unet", "sc_former": "sc_former",
+            "scnet_roformer": "sc_former"}
+
+
+def family(model_type):
+    return importlib.import_module(f"families.{FAMILIES[model_type]}")
+
+
+def ported(model_type):
+    """An MSST model_type is ported once its family module exists."""
+    return model_type in FAMILIES and importlib.util.find_spec(f"families.{FAMILIES[model_type]}") is not None
 
 
 # ---------------------------------------------------------------- STFT geometry (what Rust runs)
@@ -69,13 +82,25 @@ class Geometry:
         self.chunk = chunk
         self.pad_mode = "reflect"  # torch.stft's default
         self.normalization = "frameLength"  # torch.stft normalized=True: 1/sqrt(n_fft)
-        if info.model_type == MDX23C:
+        # torch.stft center=True; else frames from pad_left zeros (manifest `center`, `padLeft`), Nyquist bin kept
+        self.center, self.pad_left, self.drop_nyquist = True, 0, False
+        kind = family(info.model_type).GEOMETRY  # which STFT the model runs (families/__init__.py)
+        if callable(kind):
+            g = kind(model, chunk)
+            self.n_fft, self.hop, self.win = g["n_fft"], g["hop"], g["win"]
+            self.normalized, self.window, self.pad_right = g["normalized"], g["window"], g["pad_right"]
+            self.pad_mode = g.get("pad_mode", self.pad_mode)
+            self.normalization = g.get("normalization", self.normalization)
+            self.center = g.get("center", self.center)
+            self.pad_left = g.get("pad_left", self.pad_left)
+            self.drop_nyquist = g.get("drop_nyquist", self.drop_nyquist)
+        elif kind == "mdx23c":
             self.n_fft = self.win = model.stft.n_fft
             self.hop = model.stft.hop_length
             self.normalized = False  # tfc_tdf_v3.py STFT: torch.stft defaults, periodic Hann, center
             self.window = "hann"
             self.pad_right = 0
-        elif info.model_type == SCNET:
+        elif kind == "scnet":
             c = model.stft_config
             self.n_fft, self.hop, self.win = c["n_fft"], c["hop_length"], c["win_length"]
             self.normalized = c["normalized"]
@@ -85,7 +110,7 @@ class Geometry:
             if (chunk + pad) // self.hop % 2 == 0:
                 pad += self.hop
             self.pad_right = pad
-        elif info.model_type == BANDIT:
+        elif kind == "bandit":
             # _spectral.py: torchaudio Spectrogram / InverseSpectrogram; their normalized=True is the window norm
             # (forward / sqrt(sum w^2), inverse * it), pad_mode from the config ("constant": zeros).
             s = model.stft
@@ -107,9 +132,29 @@ class Geometry:
             self.pad_right = 0
         if self.pad_mode not in ("reflect", "constant"):
             raise ValueError(f"STFT pad_mode {self.pad_mode!r} is not representable in the manifest")
-        self.dim_t = 1 + (chunk + self.pad_right) // self.hop
+        if self.center and self.pad_left:
+            raise ValueError("STFT pad_left needs center=False")
+        if not self.center and (self.pad_mode != "constant" or self.win != self.n_fft or self.normalized):
+            raise ValueError("uncentred STFT: zero padding, a full-length window, no normalization")
+        if self.center:
+            self.dim_t = 1 + (chunk + self.pad_right) // self.hop
+        else:
+            self.dim_t = 1 + (self.pad_left + chunk + self.pad_right - self.n_fft) // self.hop
+
+    def manifest_stft(self):
+        """Manifest `stft`; the uncentred layout's fields only when they differ from the centred default."""
+        e = {"nFft": self.n_fft, "hop": self.hop, "window": self.window, "normalized": bool(self.normalized),
+             "padMode": self.pad_mode, "normalization": self.normalization}
+        if not self.center:
+            e["center"], e["padLeft"] = False, self.pad_left
+        if self.drop_nyquist:
+            e["dropNyquist"] = True
+        return e
 
     def _window(self):
+        if self.window == "hannInterior":  # MATLAB hanning(n), SC-Former: float64, then float32
+            n = torch.arange(self.win, dtype=torch.float64) + 1
+            return (0.5 * (1 - torch.cos(2 * np.pi * n / (self.win + 1)))).float()
         return torch.hann_window(self.win) if self.window == "hann" else None
 
     def _window_norm(self):
@@ -122,12 +167,14 @@ class Geometry:
 
     def stft(self, audio):
         """audio [B, S, chunk] -> spec [B, S, F, T, 2]"""
-        if self.pad_right:
-            audio = F.pad(audio, (0, self.pad_right))
+        if self.pad_right or self.pad_left:
+            audio = F.pad(audio, (self.pad_left, self.pad_right))
         B, S, L = audio.shape
         z = torch.stft(audio.reshape(B * S, L), n_fft=self.n_fft, hop_length=self.hop, win_length=self.win,
-                       window=self._window(), center=True, pad_mode=self.pad_mode, normalized=self._torch_normalized(),
-                       return_complex=True)
+                       window=self._window(), center=self.center, pad_mode=self.pad_mode,
+                       normalized=self._torch_normalized(), return_complex=True)
+        if self.drop_nyquist:
+            z = z[:, :-1]
         norm = self._window_norm()
         if norm is not None:
             z = z / norm
@@ -138,9 +185,21 @@ class Geometry:
         """spec_out [B, N, S, F, T, 2] -> audio [B, N, S, chunk] (`length` = chunk + padRight, then cropped)"""
         B, N, S, Fr, T, _ = spec_out.shape
         z = torch.view_as_complex(spec_out.reshape(B * N * S, Fr, T, 2).contiguous())
+        if self.drop_nyquist:
+            z = F.pad(z, (0, 0, 0, 1))
         norm = self._window_norm()
         if norm is not None:
             z = z * norm
+        if not self.center:
+            # irfft, window, overlap-add, divided by the overlap-added squared window, cropped after pad_left
+            # (sc_former.py istft)
+            w = self._window()
+            frames = torch.fft.irfft(z, n=self.n_fft, dim=1) * w[:, None]
+            total = (T - 1) * self.hop + self.n_fft
+            fold = dict(output_size=(1, total), kernel_size=(1, self.n_fft), stride=(1, self.hop))
+            y = F.fold(frames, **fold).reshape(B, N, S, total)
+            envelope = F.fold((w**2)[None, :, None].expand(1, -1, T), **fold).reshape(total)
+            return y[..., self.pad_left : self.pad_left + self.chunk] / envelope[self.pad_left : self.pad_left + self.chunk]
         y = torch.istft(z, n_fft=self.n_fft, hop_length=self.hop, win_length=self.win, window=self._window(),
                         center=True, normalized=self._torch_normalized(), length=self.chunk + self.pad_right)
         y = y.reshape(B, N, S, -1)
@@ -150,12 +209,15 @@ class Geometry:
 def convert_one(info, a, uvr):
     t_start = time.perf_counter()
     phases = Phases()
-    family = FAMILIES[info.model_type]
+    fam = family(info.model_type)
+    from_msst = info.kind == "msst"
     with phases("build"):
-        model = mdxc_uvr.build_model(info)
-    geo = Geometry(info, model, mdxc_uvr.chunk_size(info.cfg, a.dim_t))
+        model = msst.build_model(info, fam.build_msst) if from_msst else mdxc_uvr.build_model(info)
+    # MSST's demix runs its config's chunk; --dim-t is UVR's segment size (find_hop_size * (N - 1)) for either source
+    chunk = msst.chunk_size(info.cfg) if from_msst and a.dim_t is None else mdxc_uvr.chunk_size(info.cfg, a.dim_t)
+    geo = Geometry(info, model, chunk)
     out_dir = export_dir(a.out, info.name, f"t{geo.dim_t}")
-    if skipped := existing_export(out_dir, a.force, info.name, MANIFEST_FORMAT):
+    if skipped := existing_export(out_dir, a.force, info.name, MDXC_FORMATS):
         return skipped
     log(f"{info.name}: {info.model_type}, chunk {geo.chunk}, padRight {geo.pad_right}, T {geo.dim_t}")
 
@@ -166,20 +228,20 @@ def convert_one(info, a, uvr):
     # to 33 dB apart), and even with the iSTFT on CPU the 1101-frame Karaoke_GaboxV1 drifted to 77 dB over its
     # chained stages (each stage 121-136 dB alone; CPU torch vs this graph: 107 dB). `device` (CUDA when available)
     # only runs the stage pass that produces trace inputs; SCNet's FFT stages stay on CPU there too.
-    device = torch.device("cpu") if family.CPU_STAGE_PASS else a.device
+    device = torch.device("cpu") if fam.CPU_STAGE_PASS else a.device
     # The reference runs later, on a copy taken now: the stage build and trace pass leave state behind in some
     # models (SCNet's forward after them moves by 122 dB SDR).
     ref_model = copy.deepcopy(model)
     with torch.no_grad():
         spec = geo.stft(audio)
-        stages = family.build_stages(info, model, audio, spec)
+        stages = fam.build_stages(info, model, audio, spec)
         tmp_dir = partial_dir(out_dir)
         t0 = time.perf_counter()
-        with export_rewrites(), family.rewrites():
+        with export_rewrites(), fam.rewrites():
             trace_args, shapes = trace_pass(stages, spec, device)
             for st, args in zip(stages, trace_args):
                 export_stage(tmp_dir, st.module, args, st.file, st.inputs, st.outputs, st.rows)
-            variants = family.variants(tmp_dir, stages, trace_args, shapes)
+            variants = fam.variants(tmp_dir, stages, trace_args, shapes)
         t_export = round(time.perf_counter() - t0, 1)
 
     def reference(untouched):
@@ -203,7 +265,7 @@ def convert_one(info, a, uvr):
     with phases("stageMemory"):
         measure.stages(stages, shapes)
     with phases("composeWhole"):
-        whole_rows = family.compose_whole(tmp_dir, stages, shapes, variants.whole) if variants.whole is not None else None
+        whole_rows = fam.compose_whole(tmp_dir, stages, shapes, variants.whole) if variants.whole is not None else None
     for st in coarse:
         with phases("fold"):
             fold_graph(os.path.join(tmp_dir, st.file))
@@ -239,10 +301,14 @@ def convert_one(info, a, uvr):
     # (every layer graph is the same composition; the last one also reads the v2 value residuals), every R7
     # stage whole. Each check feeds all of a graph's inputs and compares its first output. An end-to-end ORT CPU
     # run per variant took ~1 min each; `--verify-plans` still runs those for every coarse plan.
-    keep = {}
+    # A DirectML variant is checked on the first VARIANT_ROWS rows along its stage's own row axis (time stages: bands
+    # on axis 0; freq stages: frames, e.g. axis 1); a tensor two such stages cut on different axes is kept whole.
+    axes = {}
     for st in stages:
         if st.directml_file:
-            keep.update(dict.fromkeys([*st.inputs, st.outputs[0]], (0, VARIANT_ROWS)))
+            for n in [*st.inputs, st.outputs[0]]:
+                axes.setdefault(n, set()).add(st.rows[1][n])
+    keep = {n: (next(iter(a)), VARIANT_ROWS) if len(a) == 1 else None for n, a in axes.items()}
     for st in stages:
         if st.webgpu_file:
             keep.update(dict.fromkeys([*st.inputs, st.outputs[0]]))
@@ -261,8 +327,11 @@ def convert_one(info, a, uvr):
     checks = {"main": sdr}
     log(f"{info.name}: staged chain {sdr} dB; checking variant graphs")
     t0 = time.perf_counter()
-    head = lambda n: np.ascontiguousarray(kept[n][:VARIANT_ROWS])  # noqa: E731  (whole when the layer check keeps it)
-    dml = [graph_check(st.directml_file, {n: head(n) for n in st.inputs}, {st.outputs[0]: head(st.outputs[0])})
+    def head(st, n):
+        """The first VARIANT_ROWS rows of kept tensor `n` along stage `st`'s row axis (kept whole or already cut)."""
+        return np.ascontiguousarray(kept[n].take(range(VARIANT_ROWS), axis=st.rows[1][n]))
+
+    dml = [graph_check(st.directml_file, {n: head(st, n) for n in st.inputs}, {st.outputs[0]: head(st, st.outputs[0])})
            for st in stages if st.directml_file]
     if dml:
         checks["directmlStages"] = result["directmlStagesSdrDb"] = round(min(dml), 2)
@@ -279,17 +348,18 @@ def convert_one(info, a, uvr):
     result["variantCheckSeconds"] = round(time.perf_counter() - t0, 1)
     del kept
     for backends, _, chain in plans:
-        if a.verify_plans or family.VERIFY_PLANS:
+        if a.verify_plans or fam.VERIFY_PLANS:
             key = f"{backends[0]}Plan"
             result[key] = verify(chain)[0]
             checks[key] = result[key]["cpuSdrDb"]
     check_sdr(checks, result, tmp_dir)
 
     manifest = {
-        "format": MANIFEST_FORMAT,
+        "format": 0,  # set below (mdxc_format)
         "modelType": info.model_type,
         "source": {"file": info.name, "hash": info.hash, "config": info.config_name},
         "uvrData": info.data,
+        **({"msst": {"modelType": info.model_type, "config": info.msst_config}} if from_msst else {}),
         "input": "spec",
         "output": "spec_out",
         "stages": [stage_entry(tmp_dir, st) for st in stages],
@@ -298,15 +368,16 @@ def convert_one(info, a, uvr):
         "chunk": geo.chunk,
         "padRight": geo.pad_right,
         "dimT": geo.dim_t,
-        "stft": {"nFft": geo.n_fft, "hop": geo.hop, "window": geo.window, "normalized": bool(geo.normalized),
-                 "padMode": geo.pad_mode, "normalization": geo.normalization},
+        "stft": geo.manifest_stft(),
         "stems": info.stems,
         "instruments": info.instruments,
         "targetInstrument": info.target,
-        "converter": {"version": CONVERTER_VERSION, "modelSource": mdxc_uvr.MODEL_SOURCE[info.model_type]},
+        "converter": {"version": CONVERTER_VERSION,
+                      "modelSource": f"MSST@{msst.MSST_COMMIT}" if from_msst else mdxc_uvr.MODEL_SOURCE[info.model_type]},
         "verify": {"cpuSdrDb": sdr, "chunkSeconds": round(geo.chunk / mdxc_uvr.SAMPLE_RATE, 3),
                    **{f"{k}CpuSdrDb": v for k, v in checks.items() if k != "main"}},
     }
+    manifest["format"] = mdxc_format(manifest)
     with phases("publish"):
         publish(tmp_dir, out_dir, manifest)
     result["phaseSeconds"] = phases
@@ -321,14 +392,22 @@ def main():
     p.add_argument("--device", choices=["cuda", "cpu"], default=None,
                    help="torch device of the stage pass that feeds the exports (default: cuda when available); "
                         "the reference forward always runs on CPU")
+    p.add_argument("--msst", action="store_true",
+                   help="convert the MSST checkpoints of tools/hf/models.json (entries with an `msst` block; downloaded "
+                        "into .references/msst-weights) instead of the UVR install's")
     p.add_argument("--verify-plans", action="store_true",
                    help="also run every coarse plan (whole DirectML graph, WebGPU layers) end to end on ORT CPU "
                         "(minutes; the whole graph needs ~10 GB of RAM)")
     a = p.parse_args()
     guard.start_ram_watchdog()
-    uvr = uvr_mod.uvr_dir(a.uvr_dir)
     a.out = a.out or default_models_dir()
-    models = select_models(mdxc_uvr.scan(uvr), a.model, mdxc_uvr.mdx_models_dir(uvr))
+    if a.msst:
+        # UVR's resampler loads a non-44.1 kHz --verify-audio; the MSST models themselves need no UVR install
+        uvr = a.uvr_dir or os.environ.get("SABITORI_UVR_DIR")
+        models = msst.scan(a.model, ported)
+    else:
+        uvr = uvr_mod.uvr_dir(a.uvr_dir)
+        models = select_models(mdxc_uvr.scan(uvr), a.model, mdxc_uvr.mdx_models_dir(uvr))
 
     if a.list:
         for m in models:

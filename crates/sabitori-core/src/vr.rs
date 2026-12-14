@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// Free batch axis of the exported graph.
-const BATCH_DIM: &str = "batch";
+pub(crate) const BATCH_DIM: &str = "batch";
 /// UVR on Windows: `spec_utils.wav_resolution`, the resampler that recombines bands.
 const RECOMBINE_RES_TYPE: &str = "sinc_fastest";
 /// separate.py `vr_denoiser`'s `cropsize`: the window the deverb/denoise chain's exports are converted at.
@@ -142,7 +142,8 @@ pub struct Source {
 
 impl Manifest {
     pub fn read(dir: &Path) -> Result<Self> {
-        let (path, v) = crate::mdxc::manifest_json(dir, Some("vr"), FORMAT, "re-export it (tools/convert_vr.py) or download it again")?;
+        let (path, v) =
+            crate::mdxc::manifest_json(dir, Some("vr"), FORMAT..=FORMAT, "re-export it (tools/convert_vr.py) or download it again")?;
         let m: Self = serde_json::from_value(v).with_context(|| format!("parsing {}", path.display()))?;
         ensure!(
             m.roi > 0 && m.window == m.roi + 2 * m.offset,
@@ -223,6 +224,7 @@ impl VrModel {
             outputs: vec![manifest.output.clone()],
             slices: None,
             dims: vec![(BATCH_DIM.to_owned(), batch as i64)],
+            dml_graph_fusion: true,
         };
         let runner = Runner::load(rt, dir, cfg, guard, "VR", vec![stage], &[manifest.output.as_str()], |_, _| Ok(()))?;
         Ok(Self { runner, estimate, manifest, dir: dir.to_owned(), batch, inference_seconds: 0.0 })

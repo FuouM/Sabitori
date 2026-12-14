@@ -182,7 +182,7 @@ def convert_one(info, chunk_size, a, uvr):
     if C % hop:
         raise ValueError(f"chunk {C} is not a whole number of hops ({hop})")
     out_dir = export_dir(a.out, info.name, f"c{chunk_size}")
-    if skipped := existing_export(out_dir, a.force, info.name, MANIFEST_FORMAT):
+    if skipped := existing_export(out_dir, a.force, info.name, (MANIFEST_FORMAT,)):
         return skipped
     log(f"{info.name}: {info.config_name} {info.params}, chunk {chunk_size} s, T {frames}")
 

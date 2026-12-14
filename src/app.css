@@ -77,9 +77,10 @@
     padding: 4px 6px 1px;
     color: var(--sys-text-secondary);
   }
+  /* Name, then the muted detail; a long name keeps 70 % and ends in an ellipsis, the detail takes the rest. */
   .st-picker-item {
-    display: grid;
-    grid-template-columns: 18px 1fr;
+    display: flex;
+    gap: 8px;
     align-items: center;
     min-height: var(--sw-menu-item-h);
     padding: 0 6px 0 4px;
@@ -90,10 +91,30 @@
     background: var(--sys-highlight-bg);
     color: var(--sys-highlight-text);
   }
+  .st-picker-check {
+    flex: 0 0 18px;
+    margin-right: -8px;
+  }
   .st-picker-label {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 70%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .st-picker-detail {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: right;
+    font-size: var(--font-sm);
+    color: var(--sys-text-secondary);
+  }
+  .st-picker-item--active .st-picker-detail {
+    color: inherit;
   }
   .st-picker-empty {
     padding: 6px;
@@ -129,13 +150,23 @@
     padding: 6px 8px;
     font-size: var(--font-sm);
   }
-  .st-track-name,
   .st-clip {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .st-track .ds-fill {
+  /* Long names (files, models, errors) wrap anywhere instead of running past the row; at most two lines. */
+  .st-track-name,
+  .st-wrap {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .st-track .ds-fill,
+  .st-import-list .ds-fill {
     min-width: 0;
   }
   .st-item-progress {
@@ -155,6 +186,10 @@
   .st-error {
     color: var(--sys-danger);
     white-space: pre-wrap;
+  }
+  .st-gpu-faults {
+    max-height: 160px;
+    overflow-y: auto;
   }
   .st-status-progress {
     width: 160px;

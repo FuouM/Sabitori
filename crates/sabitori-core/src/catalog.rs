@@ -266,7 +266,7 @@ pub fn scan(models_dir: &Path) -> Result<Vec<CatalogModel>> {
 /// The graph files of the export in `dir` and the backends that may run each (in
 /// [`Backend::ALL`] order): an MDX-Net model every backend; a VR graph the backends it serves; an
 /// MDX-C or Apollo stage graph each backend through its variant, a coarse plan's graphs only that
-/// plan's backends. `manifest.json`, which every backend reads, is not listed.
+/// plan's backends. `manifest.json` and `gpu-proofs.json`, which every backend reads, are not listed.
 pub fn export_files(dir: &Path) -> Result<Vec<(String, Vec<Backend>)>> {
     let mut files: Vec<(String, Vec<Backend>)> = Vec::new();
     let mut add = |file: &str, b: Backend| match files.iter_mut().find(|(f, _)| f == file) {

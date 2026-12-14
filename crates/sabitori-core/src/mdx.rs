@@ -13,10 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ort::{
-    session::{RunOptions, Session},
-    value::TensorRef,
-};
+use ort::{session::RunOptions, value::TensorRef};
 use realfft::num_complex::Complex32;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -24,7 +21,7 @@ use yojin::{
     guard::gib,
     memory::Graph,
     plan::{self, DoesNotFit, Factor},
-    runtime::{Backend, Runtime, SessionConfig},
+    runtime::{Backend, Model, Runtime, SessionConfig},
 };
 
 use crate::{
@@ -37,7 +34,7 @@ use crate::{
 /// UVR's fixed MDX-Net hop.
 const HOP: usize = 1024;
 /// Free batch dimension of UVR's MDX-Net exports.
-const BATCH_DIM: &str = "batch_size";
+pub(crate) const BATCH_DIM: &str = "batch_size";
 /// Batches queued between pipeline stages.
 const PIPELINE_DEPTH: usize = 2;
 
@@ -72,8 +69,12 @@ pub struct Source {
 impl Package {
     /// The package in `dir`; fails unless its `uvrData` carries the MDX parameters.
     pub fn read(dir: &Path) -> Result<Self> {
-        let (path, v) =
-            crate::mdxc::manifest_json(dir, Some(FAMILY), FORMAT, "package it again (sabitori-cli package-mdx) or download it again")?;
+        let (path, v) = crate::mdxc::manifest_json(
+            dir,
+            Some(FAMILY),
+            FORMAT..=FORMAT,
+            "package it again (sabitori-cli package-mdx) or download it again",
+        )?;
         let p: Self = serde_json::from_value(v).with_context(|| format!("parsing {}", path.display()))?;
         p.params().with_context(|| format!("{}", path.display()))?;
         Ok(p)
@@ -143,7 +144,7 @@ impl Default for MdxOptions {
 }
 
 pub struct MdxModel {
-    session: Session,
+    session: Model,
     input: String,
     pub params: MdxParams,
     pub hash: String,
@@ -206,7 +207,7 @@ impl MdxModel {
             );
             return Err(need.context(DoesNotFit(dir.to_owned())));
         };
-        let mut cfg = cfg.clone();
+        let mut cfg = crate::gpu_safety::for_export(cfg, dir)?;
         cfg.dimension_overrides.retain(|(n, _)| n != BATCH_DIM);
         cfg.dimension_overrides.push((BATCH_DIM.to_owned(), batch as i64));
         let session = rt.session(path, &cfg)?;
@@ -280,10 +281,10 @@ impl MdxModel {
 }
 
 /// Runs the model on `data`, writing its output to `out` (resized to match).
-fn run_session(session: &mut Session, input: &str, shape: [usize; 4], data: &[f32], out: &mut Vec<f32>, run: &RunOptions) -> Result<()> {
+fn run_session(session: &mut Model, input: &str, shape: [usize; 4], data: &[f32], out: &mut Vec<f32>, run: &RunOptions) -> Result<()> {
     let tensor = TensorRef::from_array_view((shape, data))?;
     let mut span = profile::span("ort.run");
-    let outputs = session.run_with_options(ort::inputs![input => tensor], run).context("MDX-Net inference")?;
+    let outputs = session.run(ort::inputs![input => tensor], run).context("MDX-Net inference")?;
     span.bytes(size_of_val(data));
     drop(span);
     let mut copy = profile::span("ort.out");

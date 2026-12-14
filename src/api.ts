@@ -185,15 +185,18 @@ export type JobEvent =
   | { type: "fileDone"; file: number; result: FileResult }
   | { type: "done" }
   | { type: "cancelled" }
-  /** `memory`: the memory guard refused or stopped the job, or the model's plan does not fit the VRAM limit. */
-  | { type: "failed"; message: string; memory: boolean };
+  /** `memory`: the memory guard refused or stopped the job, or the model's plan does not fit the VRAM limit. `gpu`: GPU safety stopped it. */
+  | { type: "failed"; message: string; memory: boolean; gpu: GpuStop | null };
+
+/** Why GPU safety stopped a job: a lost GPU device or the lockout after one (`fault`), or a graph never proven on the backend. */
+export type GpuStop = "fault" | "unproven";
 
 export type QueueItemState =
   | { kind: "queued" }
   | { kind: "running" }
   | { kind: "done"; result: FileResult }
-  /** `memory`: the memory guard stopped it (VRAM over the job limit, or RAM/commit under the floor), or the model's plan does not fit the VRAM limit. */
-  | { kind: "failed"; message: string; memory: boolean }
+  /** `memory`: the memory guard stopped it (VRAM over the job limit, or RAM/commit under the floor), or the model's plan does not fit the VRAM limit. `gpu`: GPU safety stopped it (the job ends). */
+  | { kind: "failed"; message: string; memory: boolean; gpu: GpuStop | null }
   | { kind: "cancelled" };
 
 export interface QueueItem {
@@ -218,6 +221,38 @@ export function isMultiStem(m: CatalogModel | undefined): boolean {
 /** "Vocals / Instrumental", or "5 stems: Kick, Snare, …". */
 export function stemSummary(stems: string[]): string {
   return stems.length <= 2 ? stems.join(" / ") : `${stems.length} stems: ${stems.join(", ")}`;
+}
+
+/** Output-type groups in list order; other single-instrument models get their instrument's name, after these. */
+const OUTPUT_GROUPS = ["Vocals / Instrumental", "Multi-stem", "Drums", "Drum parts", "Bass", "Guitar", "Piano", "Other"] as const;
+const OUTPUT_GROUPS_LAST = ["Echo & reverb", "Noise", "Crowd", "Speech / Music / Effects", "Similarity", "Restoration"] as const;
+
+/** The kind of output a model writes, from its stems ("No Drums" counts as Drums; an instrument and "Other", as a
+ * two-instrument model's manifest lists them, counts as that instrument): the model lists' groups. */
+export function outputGroup(family: Family, stems: readonly string[]): string {
+  if (family === "apollo") return "Restoration";
+  let base = [...new Set(stems.map((s) => s.replace(/^no\s+/i, "").toLowerCase()))];
+  if (base.length === 2 && base.includes("other")) base = base.filter((s) => s !== "other");
+  const has = (s: string) => base.includes(s);
+  if (has("kick") || has("snare")) return "Drum parts";
+  if (has("speech") || has("dialog") || has("effects")) return "Speech / Music / Effects";
+  if (base.length > 2 || (base.length === 2 && !(has("vocals") && has("instrumental")))) return "Multi-stem";
+  if (has("vocals") || has("instrumental")) return "Vocals / Instrumental";
+  if (has("reverb") || has("echo") || has("dry")) return "Echo & reverb";
+  const one = base[0];
+  if (one === undefined) return "Other";
+  return one.charAt(0).toUpperCase() + one.slice(1);
+}
+
+/** List order of `outputGroup` names. */
+export function compareOutputGroups(a: string, b: string): number {
+  const rank = (g: string) => {
+    const i = (OUTPUT_GROUPS as readonly string[]).indexOf(g);
+    if (i >= 0) return i;
+    const j = (OUTPUT_GROUPS_LAST as readonly string[]).indexOf(g);
+    return j >= 0 ? 1000 + j : 500;
+  };
+  return rank(a) - rank(b) || a.localeCompare(b);
 }
 
 export function fileName(path: string): string {
@@ -269,6 +304,33 @@ export function settledError(r: Settled<unknown> | null): string | null {
 
 export const AUDIO_EXTENSIONS = ["wav", "flac", "mp3", "m4a", "aac", "ogg", "oga", "aif", "aiff"];
 
+/** A GPU fault the safety ledger recorded; `time` in Unix seconds. */
+export interface GpuFault {
+  kind: "deviceLost" | "processEnded";
+  graph: string;
+  file: string;
+  backend: Backend;
+  adapter: string;
+  message: string;
+  pid: number;
+  time: number;
+}
+
+/** The models folder's GPU safety ledger (`.gpu-safety.json`). */
+export interface GpuSafetyInfo {
+  ledger: {
+    path: string;
+    /** The fault that locked GPU work; null = GPU work allowed. */
+    lockout: GpuFault | null;
+    faults: GpuFault[];
+    pending: { file: string; backend: Backend; pid: number; time: number }[];
+    /** Proofs recorded on this machine. */
+    proofs: unknown[];
+  };
+  /** This process lost its GPU device: GPU work needs an app restart. */
+  restart: GpuFault | null;
+}
+
 export const api = {
   systemInfo: () => invoke<SystemInfo>("system_info"),
   vram: (adapter: number) => invoke<VramState>("vram", { adapter }),
@@ -284,6 +346,9 @@ export const api = {
   queueCancel: (id: number) => invoke<void>("queue_cancel", { id }),
   queuePause: (paused: boolean) => invoke<void>("queue_pause", { paused }),
   unloadModel: () => invoke<void>("unload_model"),
+  gpuSafety: () => invoke<GpuSafetyInfo>("gpu_safety"),
+  /** Clears the GPU lockout; `faults` also forgets the recorded faults. */
+  clearGpuLockout: (faults: boolean) => invoke<GpuSafetyInfo>("clear_gpu_lockout", { faults }),
   /** settings.json next to the executable (SABITORI_SETTINGS); null = no file yet. */
   loadSettings: () => invoke<Record<string, unknown> | null>("load_settings"),
   saveSettings: (settings: unknown) => invoke<void>("save_settings", { settings }),
