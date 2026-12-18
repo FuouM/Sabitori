@@ -3419,7 +3419,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sabitori"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "sabitori-core",
@@ -3435,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "sabitori-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "sabitori-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -5722,8 +5722,8 @@ dependencies = [
 
 [[package]]
 name = "yojin"
-version = "0.1.4"
-source = "git+https://github.com/FuouM/yojin?tag=v0.1.4#fd3ddcfe2832bf1de642d816f8a829a006b988e1"
+version = "0.1.5"
+source = "git+https://github.com/FuouM/yojin?tag=v0.1.5#a0ec7d4a5af28e57d68718e162ad17656cbbf35a"
 dependencies = [
  "anyhow",
  "ort",
@@ -5735,8 +5735,8 @@ dependencies = [
 
 [[package]]
 name = "yojin-build"
-version = "0.1.4"
-source = "git+https://github.com/FuouM/yojin?tag=v0.1.4#fd3ddcfe2832bf1de642d816f8a829a006b988e1"
+version = "0.1.5"
+source = "git+https://github.com/FuouM/yojin?tag=v0.1.5#a0ec7d4a5af28e57d68718e162ad17656cbbf35a"
 
 [[package]]
 name = "yoke"
