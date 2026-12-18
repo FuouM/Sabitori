@@ -55,7 +55,9 @@ fn resampy_with_table(x: &[f32], ratio: f64, table: &KaiserTable, full_threads: 
     // resampy produces int(len * ratio) samples; librosa's fix_length pads to the ceiling.
     let produced = (x.len() as f64 * ratio) as usize;
     let mut y = vec![0.0; (x.len() as f64 * ratio).ceil() as usize];
-    table.apply(x, &mut y[..produced], ratio, full_threads);
+    let max_threads =
+        if full_threads { yojin::runtime::default_cpu_threads() / 2 } else { (yojin::runtime::default_cpu_threads() / 4).max(1) };
+    table.apply(x, &mut y[..produced], ratio, max_threads);
     y
 }
 
@@ -93,7 +95,7 @@ impl KaiserTable {
     }
 
     /// resampy 0.2 `resample_f`, one channel; accumulates in f32 like resampy on f32 input.
-    fn apply(&self, x: &[f32], y: &mut [f32], ratio: f64, full_threads: bool) {
+    fn apply(&self, x: &[f32], y: &mut [f32], ratio: f64, max_threads: usize) {
         if y.is_empty() {
             return;
         }
@@ -102,12 +104,9 @@ impl KaiserTable {
         let index_step = (scale * Self::TABLE as f64) as usize;
         let nwin = self.win.len();
         let n_orig = x.len();
-        let max_threads =
-            if full_threads { yojin::runtime::default_cpu_threads() / 2 } else { (yojin::runtime::default_cpu_threads() / 4).max(1) };
         let parts = max_threads.clamp(1, y.len().div_ceil(PARALLEL_MIN).max(1));
         let len = y.len().div_ceil(parts).max(1);
-        let run_chunk = |chunk_start: usize, part: &mut [f32]| {
-            let mut time_register = chunk_start as f64 * time_increment;
+        let run_chunk = |mut time_register: f64, part: &mut [f32]| {
             for out in part.iter_mut() {
                 let n = time_register as usize;
                 let mut acc = 0.0f32;
@@ -138,11 +137,21 @@ impl KaiserTable {
             }
         };
         if parts == 1 {
-            run_chunk(0, y);
+            run_chunk(0.0, y);
         } else {
+            // resampy advances the time register by repeated addition; a chunk must start from that running sum
+            // (not `start * time_increment`, which rounds differently), so replay the additions serially.
+            let mut starts = Vec::with_capacity(parts);
+            let mut time_register = 0.0f64;
+            for i in 0..y.len() {
+                if i % len == 0 {
+                    starts.push(time_register);
+                }
+                time_register += time_increment;
+            }
             std::thread::scope(|s| {
-                for (k, part) in y.chunks_mut(len).enumerate() {
-                    s.spawn(move || run_chunk(k * len, part));
+                for (part, &start) in y.chunks_mut(len).zip(&starts) {
+                    s.spawn(move || run_chunk(start, part));
                 }
             });
         }
@@ -301,6 +310,19 @@ mod tests {
 
     fn sine(rate: u32, hz: f32, secs: f32) -> Vec<f32> {
         (0..(rate as f32 * secs) as usize).map(|i| (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin() * 0.5).collect()
+    }
+
+    /// Splitting resampy across threads keeps resampy's running time register: bit-identical to one thread.
+    #[test]
+    fn resampy_threads_match_one_thread_exactly() {
+        let x: Vec<f32> = (0..400_000).map(|i| ((i as f32 * 0.013).sin() + (i as f32 * 0.0007).cos()) * 0.5).collect();
+        let ratio = 44_100.0 / 48_000.0;
+        let table = KaiserTable::new(Kaiser::Best, ratio);
+        let n = (x.len() as f64 * ratio) as usize;
+        let (mut one, mut many) = (vec![0.0; n], vec![0.0; n]);
+        table.apply(&x, &mut one, ratio, 1);
+        table.apply(&x, &mut many, ratio, 7);
+        assert!(one.iter().zip(&many).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
     /// Every resampler keeps a 1 kHz tone (level and phase) away from the
