@@ -70,9 +70,38 @@ fn convert(channels: &[&Vec<f32>], orig_sr: u32, target_sr: u32, converter: Conv
     let n = channels.first().map_or(0, |c| c.len());
     let ch = channels.len();
     let ratio = target_sr as f64 / orig_sr as f64;
-    let interleaved: Vec<f32> = (0..n).flat_map(|i| channels.iter().map(move |c| c[i])).collect();
     // python-samplerate: an output buffer of int(n * ratio) frames.
     let room = (n as f64 * ratio) as usize;
+    // librosa 0.9 `fix_length` to ceil(n * ratio): zero-pad or trim.
+    let target = (n as f64 * ratio).ceil() as usize;
+    if ch == 1 {
+        let mut out = vec![0f32; room.max(target)];
+        let mut data = SrcData {
+            data_in: channels[0].as_ptr(),
+            data_out: out.as_mut_ptr(),
+            input_frames: c_long::try_from(n)?,
+            output_frames: c_long::try_from(room)?,
+            input_frames_used: 0,
+            output_frames_gen: 0,
+            end_of_input: 0,
+            src_ratio: ratio,
+        };
+        // SAFETY: `data` points at live buffers of the declared frame counts for
+        // 1 channel; src_simple writes at most `output_frames`.
+        let err = unsafe { src_simple(&mut data, converter as c_int, 1) };
+        if err != 0 {
+            // SAFETY: src_strerror returns a static NUL-terminated string.
+            let msg = unsafe { std::ffi::CStr::from_ptr(src_strerror(err)) };
+            bail!("libsamplerate: {}", msg.to_string_lossy());
+        }
+        let generated = data.output_frames_gen as usize;
+        if generated < target {
+            out[generated..target].fill(0.0);
+        }
+        out.truncate(target);
+        return Ok(vec![out]);
+    }
+    let interleaved: Vec<f32> = (0..n).flat_map(|i| channels.iter().map(move |c| c[i])).collect();
     let mut out = vec![0f32; room * ch];
     let mut data = SrcData {
         data_in: interleaved.as_ptr(),
@@ -93,8 +122,6 @@ fn convert(channels: &[&Vec<f32>], orig_sr: u32, target_sr: u32, converter: Conv
         bail!("libsamplerate: {}", msg.to_string_lossy());
     }
     let generated = data.output_frames_gen as usize;
-    // librosa 0.9 `fix_length` to ceil(n * ratio): zero-pad or trim.
-    let target = (n as f64 * ratio).ceil() as usize;
     Ok((0..ch).map(|c| (0..target).map(|i| if i < generated { out[i * ch + c] } else { 0.0 }).collect()).collect())
 }
 

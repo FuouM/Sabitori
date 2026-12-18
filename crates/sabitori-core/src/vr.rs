@@ -748,70 +748,84 @@ fn spec_to_wav(spec_m: &Spec, p: &ModelParam, vr51: bool, high_end: Option<&High
     let n = bands.len();
     // mirroring: the high end rebuilt from the mask's own spectrum below the pre-filter
     let extra = high_end.map(|he| mirroring(spec_m, he, p)).transpose()?;
+    let mut offsets = Vec::with_capacity(n);
     let mut offset = 0;
+    for b in &bands {
+        offsets.push(offset);
+        offset += b.crop_stop - b.crop_start;
+    }
+    let band_waves: Vec<[Vec<f32>; 2]> = std::thread::scope(|sc| {
+        let jobs: Vec<_> = bands
+            .iter()
+            .zip(&offsets)
+            .enumerate()
+            .map(|(d, (b, &off))| {
+                let extra = &extra;
+                sc.spawn(move || -> Result<[Vec<f32>; 2]> {
+                    let mut s = Spec::zeros(b.n_fft / 2 + 1, spec_m.frames);
+                    let h = b.crop_stop - b.crop_start;
+                    for ch in 0..2 {
+                        for k in 0..h {
+                            s.row_mut(ch, b.crop_start + k).copy_from_slice(spec_m.row(ch, off + k));
+                        }
+                    }
+                    if d == n - 1 {
+                        if let (Some(he), Some(extra)) = (high_end, extra) {
+                            let max_bin = b.n_fft / 2;
+                            for ch in 0..2 {
+                                for k in 0..he.h {
+                                    s.row_mut(ch, max_bin - he.h + k).copy_from_slice(extra.row(ch, k));
+                                }
+                            }
+                        }
+                        if b.hpf_start.unwrap_or(-1) > 0 {
+                            let (start, stop) = (idx(b.hpf_start, "hpf_start")?, idx(b.hpf_stop, "hpf_stop")? - 1);
+                            if vr51 {
+                                for (bin, g) in hp_filter_mask(s.bins, start, stop).iter().enumerate() {
+                                    s.scale_bin(bin, *g as f32);
+                                }
+                            } else {
+                                fft_hp_filter(&mut s, start, stop);
+                            }
+                        }
+                    } else {
+                        let (lps, lpe) = (idx(b.lpf_start, "lpf_start")?, idx(b.lpf_stop, "lpf_stop")?);
+                        if d > 0 {
+                            let (start, stop) = (idx(b.hpf_start, "hpf_start")?, idx(b.hpf_stop, "hpf_stop")? - 1);
+                            if vr51 {
+                                for (bin, g) in hp_filter_mask(s.bins, start, stop).iter().enumerate() {
+                                    s.scale_bin(bin, *g as f32);
+                                }
+                            } else {
+                                fft_hp_filter(&mut s, start, stop);
+                            }
+                        }
+                        if vr51 {
+                            for (bin, g) in lp_filter_mask(s.bins, lps, lpe).iter().enumerate() {
+                                s.scale_bin(bin, *g as f32);
+                            }
+                        } else {
+                            fft_lp_filter(&mut s, lps, lpe);
+                        }
+                    }
+                    let _istft = profile::span("vr.istft");
+                    Ok(spectrogram_to_wave(&s, b, p, vr51))
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().expect("band istft thread panicked")).collect::<Result<_>>()
+    })?;
+
     let mut wave: Option<[Vec<f32>; 2]> = None;
-    for (d, b) in bands.iter().enumerate() {
-        let mut s = Spec::zeros(b.n_fft / 2 + 1, spec_m.frames);
-        let h = b.crop_stop - b.crop_start;
-        for ch in 0..2 {
-            for k in 0..h {
-                s.row_mut(ch, b.crop_start + k).copy_from_slice(spec_m.row(ch, offset + k));
-            }
-        }
-        offset += h;
+    for (d, (b, w)) in bands.iter().zip(band_waves).enumerate() {
+        let summed = match wave.take() {
+            None => w,
+            Some(acc) => add(acc, w)?,
+        };
         if d == n - 1 {
-            if let (Some(he), Some(extra)) = (high_end, &extra) {
-                let max_bin = b.n_fft / 2;
-                for ch in 0..2 {
-                    for k in 0..he.h {
-                        s.row_mut(ch, max_bin - he.h + k).copy_from_slice(extra.row(ch, k));
-                    }
-                }
-            }
-            if b.hpf_start.unwrap_or(-1) > 0 {
-                let (start, stop) = (idx(b.hpf_start, "hpf_start")?, idx(b.hpf_stop, "hpf_stop")? - 1);
-                if vr51 {
-                    for (bin, g) in hp_filter_mask(s.bins, start, stop).iter().enumerate() {
-                        s.scale_bin(bin, *g as f32);
-                    }
-                } else {
-                    fft_hp_filter(&mut s, start, stop);
-                }
-            }
-            let istft = profile::span("vr.istft");
-            let w = spectrogram_to_wave(&s, b, p, vr51);
-            drop(istft);
-            wave = Some(match wave {
-                None => w,
-                Some(acc) => add(acc, w)?,
-            });
+            wave = Some(summed);
         } else {
             let next_sr = bands[d + 1].sr;
-            let (lps, lpe) = (idx(b.lpf_start, "lpf_start")?, idx(b.lpf_stop, "lpf_stop")?);
-            if d > 0 {
-                let (start, stop) = (idx(b.hpf_start, "hpf_start")?, idx(b.hpf_stop, "hpf_stop")? - 1);
-                if vr51 {
-                    for (bin, g) in hp_filter_mask(s.bins, start, stop).iter().enumerate() {
-                        s.scale_bin(bin, *g as f32);
-                    }
-                } else {
-                    fft_hp_filter(&mut s, start, stop);
-                }
-            }
-            if vr51 {
-                for (bin, g) in lp_filter_mask(s.bins, lps, lpe).iter().enumerate() {
-                    s.scale_bin(bin, *g as f32);
-                }
-            } else {
-                fft_lp_filter(&mut s, lps, lpe);
-            }
-            let istft = profile::span("vr.istft");
-            let w = spectrogram_to_wave(&s, b, p, vr51);
-            drop(istft);
-            let summed = match wave.take() {
-                None => w,
-                Some(acc) => add(acc, w)?,
-            };
             let _resample = profile::span("vr.resample.recombine");
             let mut r = resample::librosa_resample(&summed, b.sr, next_sr, RECOMBINE_RES_TYPE)?;
             wave = Some([r.remove(0), r.remove(0)]);
@@ -867,13 +881,23 @@ fn adjust_aggr(mask: &mut [f32], bins: usize, frames: usize, is_non_accom: bool,
         per[1] += c.right;
     }
     let split = p.bands()?[0].crop_stop.min(bins);
-    for (ch, a) in per.iter().enumerate() {
-        let (low, high) = ((1.0 + a / 3.0) as f32, (1.0 + a) as f32);
-        for bin in 0..bins {
-            let e = if bin < split { low } else { high };
-            mask[(ch * bins + bin) * frames..][..frames].iter_mut().for_each(|v| *v = v.powf(e));
+    let parts = (yojin::runtime::default_cpu_threads() / 2).clamp(1, bins);
+    let bins_per_part = bins.div_ceil(parts).max(1);
+    let (m0, m1) = mask.split_at_mut(bins * frames);
+    std::thread::scope(|s| {
+        for (ch_mask, &a) in [m0, m1].into_iter().zip(&per) {
+            let (low, high) = ((1.0 + a / 3.0) as f32, (1.0 + a) as f32);
+            for (chunk_idx, part) in ch_mask.chunks_mut(bins_per_part * frames).enumerate() {
+                let bin0 = chunk_idx * bins_per_part;
+                s.spawn(move || {
+                    for (local_bin, row) in part.chunks_exact_mut(frames).enumerate() {
+                        let e = if bin0 + local_bin < split { low } else { high };
+                        row.iter_mut().for_each(|v| *v = v.powf(e));
+                    }
+                });
+            }
         }
-    }
+    });
     Ok(())
 }
 
