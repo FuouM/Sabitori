@@ -287,33 +287,30 @@ pub struct Stage {
     pub dml_graph_fusion: bool,
 }
 
-/// A tensor one stage wrote for later stages.
-struct Held {
-    name: String,
-    data: Data,
-}
-
 enum Data {
     Host {
         shape: Vec<i64>,
         data: Vec<f32>,
     },
-    /// On the WebGPU device, between stages that run whole.
-    Device(DynValue),
+    /// An ORT tensor (on the WebGPU device or host-resident), kept zero-copy
+    /// until a sliced stage or caller needs a `Vec<f32>`.
+    Value(DynValue),
 }
 
-/// A stage input: a host tensor or one held on the device.
+/// A stage input: a host slice or an owned ORT `DynValue`.
 enum Input<'a> {
     Host(&'a [i64], &'a [f32]),
-    Device(&'a DynValue),
+    Value(&'a DynValue),
 }
 
 /// Host buffers [`Runner::run`] reuses across runs; owned by the caller so
 /// they live only as long as its loop (a kept model holds no host tensors).
 #[derive(Default)]
 pub struct Tensors {
-    /// Tensors stages wrote, until their last reader ran.
-    held: Vec<Held>,
+    /// Slot names matching the last [`Runner`].
+    names: Vec<String>,
+    /// Tensors stages wrote, indexed by slot until their last reader ran.
+    slots: Vec<Option<Data>>,
     /// Released tensor buffers, reused for later outputs.
     spare: Vec<Vec<f32>>,
     /// One input slice per input of a row-sliced stage.
@@ -321,21 +318,39 @@ pub struct Tensors {
 }
 
 impl Tensors {
+    fn sync(&mut self, names: &[String]) {
+        if self.names != names {
+            self.names.clear();
+            self.names.extend_from_slice(names);
+            self.slots.clear();
+            self.slots.resize_with(names.len(), || None);
+        }
+    }
+
     /// A kept output of the last run.
     pub fn get(&self, name: &str) -> Option<&[f32]> {
-        self.held.iter().find(|h| h.name == name).and_then(|h| match &h.data {
+        let slot = self.names.iter().position(|n| n == name)?;
+        match self.slots.get(slot)?.as_ref()? {
             Data::Host { data, .. } => Some(data.as_slice()),
-            Data::Device(_) => None,
-        })
+            Data::Value(v) => v.try_extract_tensor::<f32>().ok().map(|(_, s)| s),
+        }
     }
 
     /// Moves a kept output of the last run out, e.g. to another thread; its
     /// buffer may come back through [`give`](Self::give).
     pub fn take(&mut self, name: &str) -> Option<Vec<f32>> {
-        let p = self.held.iter().position(|h| h.name == name)?;
-        match self.held.swap_remove(p).data {
+        let slot = self.names.iter().position(|n| n == name)?;
+        match self.slots.get_mut(slot)?.take()? {
             Data::Host { data, .. } => Some(data),
-            Data::Device(_) => None,
+            Data::Value(v) => {
+                let mut span = profile::span("ort.out");
+                let (_, s) = v.try_extract_tensor::<f32>().ok()?;
+                span.bytes(size_of_val(s));
+                let mut buf = self.spare.pop().unwrap_or_default();
+                buf.clear();
+                buf.extend_from_slice(s);
+                Some(buf)
+            }
         }
     }
 
@@ -352,6 +367,11 @@ impl Tensors {
     }
 }
 
+struct StageAxes {
+    in_axes: Vec<usize>,
+    out_axes: Vec<usize>,
+}
+
 /// A model's stage sessions, loaded.
 pub struct Runner {
     /// Error label (`"MDX-C stage 3 (...)"`).
@@ -359,8 +379,16 @@ pub struct Runner {
     stages: Vec<Stage>,
     /// One session per stage.
     sessions: Vec<Model>,
-    /// Per stage: the tensors it is the last reader of, released after it runs.
-    release_after: Vec<Vec<String>>,
+    /// Distinct stage-produced tensor names (index = slot id).
+    names: Vec<String>,
+    /// Per stage: input slot id (`None` = feed).
+    in_slots: Vec<Vec<Option<usize>>>,
+    /// Per stage: output slot id.
+    out_slots: Vec<Vec<usize>>,
+    /// Per stage: slot ids to release after it runs.
+    release_slots: Vec<Vec<usize>>,
+    /// Precomputed row axes for sliced stages.
+    slice_axes: Vec<Option<StageAxes>>,
     /// The WebGPU device's memory ([`Runtime::device_memory`]) when some
     /// stage outputs stay there.
     device: Option<MemoryInfo<'static>>,
@@ -413,13 +441,42 @@ impl Runner {
         for (stage, session) in stages.iter().zip(&sessions) {
             check(stage, session)?;
         }
-        let mut release_after = vec![Vec::new(); stages.len()];
-        for (i, stage) in stages.iter().enumerate() {
-            for name in stage.outputs.iter().filter(|o| !keep.contains(&o.as_str())) {
-                let last = stages.iter().rposition(|s| s.inputs.contains(name)).unwrap_or(i).max(i);
-                release_after[last].push(name.clone());
+        let mut names: Vec<String> = Vec::new();
+        for stage in &stages {
+            for out in &stage.outputs {
+                if !names.contains(out) {
+                    names.push(out.clone());
+                }
             }
         }
+        let in_slots: Vec<Vec<Option<usize>>> =
+            stages.iter().map(|s| s.inputs.iter().map(|n| names.iter().position(|o| o == n)).collect()).collect();
+        let out_slots: Vec<Vec<usize>> =
+            stages.iter().map(|s| s.outputs.iter().map(|n| names.iter().position(|o| o == n).unwrap()).collect()).collect();
+        let mut release_slots = vec![Vec::new(); stages.len()];
+        for (i, stage) in stages.iter().enumerate() {
+            for (name, &slot) in stage.outputs.iter().zip(&out_slots[i]) {
+                if !keep.contains(&name.as_str()) {
+                    let last = stages.iter().rposition(|s| s.inputs.contains(name)).unwrap_or(i).max(i);
+                    release_slots[last].push(slot);
+                }
+            }
+        }
+        let slice_axes: Vec<Option<StageAxes>> = stages
+            .iter()
+            .map(|s| {
+                s.slices
+                    .as_ref()
+                    .map(|(sr, _)| {
+                        let axis_of = |name: &str| sr.axes.get(name).copied().with_context(|| format!("no row axis for {name:?}"));
+                        Ok(StageAxes {
+                            in_axes: s.inputs.iter().map(|n| axis_of(n)).collect::<Result<Vec<_>>>()?,
+                            out_axes: s.outputs.iter().map(|n| axis_of(n)).collect::<Result<Vec<_>>>()?,
+                        })
+                    })
+                    .transpose()
+            })
+            .collect::<Result<_>>()?;
         let device = rt.device_memory(cfg.backend);
         // One slice of the whole height is the same run as an unsliced one.
         let single = |s: &Stage| s.slices.as_ref().is_none_or(|(sr, r)| *r == sr.size);
@@ -454,7 +511,11 @@ impl Runner {
             family,
             stages,
             sessions,
-            release_after,
+            names,
+            in_slots,
+            out_slots,
+            release_slots,
+            slice_axes,
             device: device.filter(|_| on_device.iter().flatten().any(|&d| d)),
             whole,
             on_device,
@@ -473,53 +534,69 @@ impl Runner {
     /// slices. Tensors past their last reader move to the spare buffers.
     /// Every session run uses `run` (the job's [`MemoryGuard`] options).
     pub fn run(&mut self, feeds: &[(&str, &[i64], &[f32])], b: &mut Tensors, run: &RunOptions) -> Result<()> {
+        b.sync(&self.names);
         let family = self.family;
         for (i, (stage, session)) in self.stages.iter().zip(self.sessions.iter_mut()).enumerate() {
             let what = || format!("{family} stage {i} ({})", stage.name);
-            let mut written: Vec<Held> = Vec::with_capacity(stage.outputs.len());
+            let mut written: Vec<(usize, Data)> = Vec::with_capacity(stage.outputs.len());
             {
                 let mut inputs: Vec<(&str, Input)> = Vec::with_capacity(stage.inputs.len());
-                for name in &stage.inputs {
-                    let input = if let Some(&(_, shape, data)) = feeds.iter().find(|f| f.0 == name) {
-                        Input::Host(shape, data)
-                    } else {
-                        let h = b.held.iter().find(|h| h.name == *name).with_context(|| format!("stage {i}: no tensor {name:?}"))?;
-                        match &h.data {
+                for (name, &in_slot) in stage.inputs.iter().zip(&self.in_slots[i]) {
+                    let input = if let Some(slot) = in_slot {
+                        let d = b.slots[slot].as_ref().with_context(|| format!("stage {i}: no tensor {name:?}"))?;
+                        match d {
                             Data::Host { shape, data } => Input::Host(shape, data),
-                            Data::Device(value) => Input::Device(value),
+                            Data::Value(value) => Input::Value(value),
                         }
+                    } else {
+                        let &(_, shape, data) =
+                            feeds.iter().find(|f| f.0 == name).with_context(|| format!("stage {i}: no feed {name:?}"))?;
+                        Input::Host(shape, data)
                     };
                     inputs.push((name, input));
                 }
                 if self.whole[i] {
                     let device = self.device.as_ref().filter(|_| self.on_device[i].contains(&true));
-                    run_whole(session, &inputs, &stage.outputs, &self.on_device[i], device, &mut b.spare, &mut written, run)
+                    run_whole(session, &inputs, &stage.outputs, &self.out_slots[i], &self.on_device[i], device, &mut written, run)
                         .with_context(what)?;
                 } else {
                     let (sr, r) = stage.slices.as_ref().with_context(|| format!("stage {i}: not sliced"))?;
+                    let axes = self.slice_axes[i].as_ref().with_context(|| format!("stage {i}: no slice axes"))?;
                     let host = inputs
                         .iter()
                         .map(|(name, input)| match input {
                             Input::Host(shape, data) => Ok((*name, *shape, *data)),
-                            Input::Device(_) => Err(anyhow::anyhow!("stage {i}: {name:?} is on the device, the stage runs in slices")),
+                            Input::Value(v) => {
+                                let (shape, data) = v
+                                    .try_extract_tensor::<f32>()
+                                    .with_context(|| format!("stage {i}: {name:?} is on the device, the stage runs in slices"))?;
+                                Ok((*name, &**shape, data))
+                            }
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    run_sliced(session, &host, &stage.outputs, sr, *r, (&mut b.slices, &mut b.spare), &mut written, run)
-                        .with_context(what)?;
+                    run_sliced(
+                        session,
+                        &host,
+                        &stage.outputs,
+                        &self.out_slots[i],
+                        sr,
+                        axes,
+                        *r,
+                        (&mut b.slices, &mut b.spare),
+                        &mut written,
+                        run,
+                    )
+                    .with_context(what)?;
                 }
             }
-            for h in written {
-                if let Some(p) = b.held.iter().position(|old| old.name == h.name) {
-                    let old = std::mem::replace(&mut b.held[p], h);
-                    b.recycle(old.data);
-                } else {
-                    b.held.push(h);
+            for (slot, data) in written {
+                if let Some(old) = b.slots[slot].replace(data) {
+                    b.recycle(old);
                 }
             }
-            for name in &self.release_after[i] {
-                if let Some(p) = b.held.iter().position(|h| h.name == *name) {
-                    let old = b.held.swap_remove(p);
-                    b.recycle(old.data);
+            for &slot in &self.release_slots[i] {
+                if let Some(old) = b.slots[slot].take() {
+                    b.recycle(old);
                 }
             }
         }
@@ -528,16 +605,16 @@ impl Runner {
 }
 
 /// One run of a stage in one piece. With `device`, the outputs marked in
-/// `on_device` stay there (I/O binding) and the rest come back to the host.
+/// `on_device` stay there (I/O binding); all outputs are held zero-copy as [`Data::Value`].
 #[allow(clippy::too_many_arguments)]
 fn run_whole(
     session: &mut Model,
     inputs: &[(&str, Input)],
     outputs: &[String],
+    out_slots: &[usize],
     on_device: &[bool],
     device: Option<&MemoryInfo>,
-    spare: &mut Vec<Vec<f32>>,
-    written: &mut Vec<Held>,
+    written: &mut Vec<(usize, Data)>,
     run: &RunOptions,
 ) -> Result<()> {
     let mut span = profile::span("ort.run");
@@ -552,7 +629,7 @@ fn run_whole(
             for (name, input) in inputs {
                 match input {
                     Input::Host(shape, data) => bind.bind_input(*name, &*TensorRef::from_array_view((shape.to_vec(), *data))?)?,
-                    Input::Device(value) => bind.bind_input(*name, *value)?,
+                    Input::Value(value) => bind.bind_input(*name, *value)?,
                 }
             }
             let host = MemoryInfo::default();
@@ -561,11 +638,9 @@ fn run_whole(
             }
             let mut values = session.run_binding(&bind, run)?;
             drop(span);
-            let mut out_span = profile::span("ort.out");
-            for (name, &d) in outputs.iter().zip(on_device) {
+            for (name, &slot) in outputs.iter().zip(out_slots) {
                 let value = values.remove(name.as_str()).with_context(|| format!("no output {name:?}"))?;
-                let data = if d { Data::Device(value) } else { host_data(&value, spare, &mut out_span)? };
-                written.push(Held { name: name.clone(), data });
+                written.push((slot, Data::Value(value)));
             }
         }
         None => {
@@ -575,30 +650,19 @@ fn run_whole(
                     *name,
                     match input {
                         Input::Host(shape, data) => TensorRef::from_array_view((shape.to_vec(), *data))?.into(),
-                        Input::Device(value) => (*value).into(),
+                        Input::Value(value) => (*value).into(),
                     },
                 ));
             }
-            let values = session.run(feeds, run)?;
+            let mut values = session.run(feeds, run)?;
             drop(span);
-            let mut out_span = profile::span("ort.out");
-            for name in outputs {
-                let data = host_data(&values[name.as_str()], spare, &mut out_span)?;
-                written.push(Held { name: name.clone(), data });
+            for (name, &slot) in outputs.iter().zip(out_slots) {
+                let value = values.remove(name.as_str()).with_context(|| format!("no output {name:?}"))?;
+                written.push((slot, Data::Value(value)));
             }
         }
     }
     Ok(())
-}
-
-/// A host copy of an output, in a spare buffer.
-fn host_data(value: &DynValue, spare: &mut Vec<Vec<f32>>, span: &mut profile::Span) -> Result<Data> {
-    let (shape, data) = value.try_extract_tensor::<f32>()?;
-    span.bytes(size_of_val(data));
-    let mut buf = spare.pop().unwrap_or_default();
-    buf.clear();
-    buf.extend_from_slice(data);
-    Ok(Data::Host { shape: shape.to_vec(), data: buf })
 }
 
 /// Runs a stage slice by slice, `r` rows each (the last slice zero-padded),
@@ -609,15 +673,16 @@ fn run_sliced(
     session: &mut Model,
     inputs: &[(&str, &[i64], &[f32])],
     outputs: &[String],
+    out_slots: &[usize],
     sr: &StageRows,
+    axes: &StageAxes,
     r: usize,
     (slices, spare): (&mut Vec<Vec<f32>>, &mut Vec<Vec<f32>>),
-    written: &mut Vec<Held>,
+    written: &mut Vec<(usize, Data)>,
     run: &RunOptions,
 ) -> Result<()> {
-    let axis_of = |name: &str| sr.axes.get(name).copied().with_context(|| format!("no row axis for {name:?}"));
-    let in_axes = inputs.iter().map(|(name, _, _)| axis_of(name)).collect::<Result<Vec<_>>>()?;
-    let out_axes = outputs.iter().map(|name| axis_of(name)).collect::<Result<Vec<_>>>()?;
+    let in_axes = &axes.in_axes;
+    let out_axes = &axes.out_axes;
     slices.resize_with(inputs.len().max(slices.len()), Vec::new);
     let mut assembled: Vec<(Vec<i64>, Vec<f32>)> = Vec::with_capacity(outputs.len());
     let mut start = 0;
@@ -626,7 +691,7 @@ fn run_sliced(
         // A full slice along a leading axis is already contiguous in the source: feed it as is.
         let direct = |shape: &[i64], axis: usize| n == r && around(shape, axis).0 == 1;
         let copy = profile::span("host.copy");
-        for (((_, shape, data), buf), &axis) in inputs.iter().zip(slices.iter_mut()).zip(&in_axes) {
+        for (((_, shape, data), buf), &axis) in inputs.iter().zip(slices.iter_mut()).zip(in_axes) {
             if !direct(shape, axis) {
                 gather(data, shape, axis, start, n, r, buf);
             }
@@ -634,7 +699,7 @@ fn run_sliced(
         drop(copy);
         let mut span = profile::span("ort.run");
         let mut feeds = Vec::with_capacity(inputs.len());
-        for (((name, shape, data), buf), &axis) in inputs.iter().zip(slices.iter()).zip(&in_axes) {
+        for (((name, shape, data), buf), &axis) in inputs.iter().zip(slices.iter()).zip(in_axes) {
             let mut s = shape.to_vec();
             s[axis] = r as i64;
             let inner = around(shape, axis).1;
@@ -645,7 +710,7 @@ fn run_sliced(
         let values = session.run(feeds, run)?;
         drop(span);
         let mut out_span = profile::span("ort.out");
-        for ((j, name), &axis) in outputs.iter().enumerate().zip(&out_axes) {
+        for ((j, name), &axis) in outputs.iter().enumerate().zip(out_axes) {
             let (shape, data) = values[name.as_str()].try_extract_tensor::<f32>()?;
             out_span.bytes(size_of_val(data));
             if assembled.len() == j {
@@ -660,8 +725,8 @@ fn run_sliced(
         }
         start += n;
     }
-    for (name, (shape, data)) in outputs.iter().zip(assembled) {
-        written.push(Held { name: name.clone(), data: Data::Host { shape, data } });
+    for (&slot, (shape, data)) in out_slots.iter().zip(assembled) {
+        written.push((slot, Data::Host { shape, data }));
     }
     Ok(())
 }
