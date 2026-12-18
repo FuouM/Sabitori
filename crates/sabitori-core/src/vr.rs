@@ -11,6 +11,7 @@
 //! they are recombined. Arithmetic follows UVR's float32 numpy.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
@@ -272,7 +273,7 @@ impl VrModel {
         let p = &m.param;
         let load_mix = profile::span("vr.load_mix");
         let (spec, high_end) = loading_mix(mix, sr, p, LoadMode::model(m.vr51), opts.high_end)?;
-        let (mag, phase): (Vec<f32>, Vec<f32>) = spec.data.iter().map(|c| (c.norm(), c.arg())).unzip();
+        let mag: Vec<f32> = spec.data.iter().map(|c| c.norm()).collect();
         drop(load_mix);
         let n_frame = spec.frames;
         let rows = 2 * spec.bins;
@@ -308,18 +309,10 @@ impl VrModel {
             let jobs: Vec<_> = wanted
                 .into_iter()
                 .map(|(name, inverse)| {
-                    let (mask, mag, phase, high_end, m) = (&mask, &mag, &phase, &high_end, &m);
+                    let (mask, spec_data, high_end, m) = (&mask, &spec.data, &high_end, &m);
                     s.spawn(move || -> Result<(String, Stereo)> {
-                        // y_spec = mask * X_mag * exp(1j * X_phase); v_spec = (1 - mask) * ...
-                        let data = mask
-                            .iter()
-                            .zip(mag)
-                            .zip(phase)
-                            .map(|((&k, &a), &ph)| {
-                                let k = if inverse { 1.0 - k } else { k };
-                                Complex32::new(ph.cos(), ph.sin()) * (k * a)
-                            })
-                            .collect();
+                        // y_spec = mask * X; v_spec = (1 - mask) * X
+                        let data = spec_data.iter().zip(mask).map(|(&c, &k)| c * if inverse { 1.0 - k } else { k }).collect();
                         let stem = Spec { bins: spec.bins, frames: n_frame, data };
                         let wave = spec_to_wav(&stem, &m.param, m.vr51, high_end.as_ref())?;
                         let wave = if m.param.sr == MODEL_RATE {
@@ -380,24 +373,20 @@ impl VrModel {
                 m.param.bins + 1
             );
             // spec_utils.wave_to_spectrogram_old
-            let (frames, mut data) = stft(&x.l, DENOISER_N_FFT, DENOISER_HOP);
-            data.extend(stft(&x.r, DENOISER_N_FFT, DENOISER_HOP).1);
+            let stft_plan = Stft::new(DENOISER_N_FFT, DENOISER_HOP, Pad::Zeros);
+            let (frames, mut data) = stft_with(&stft_plan, &x.l);
+            data.extend(stft_with(&stft_plan, &x.r).1);
             Spec { bins: DENOISER_N_FFT / 2 + 1, frames, data }
         };
-        let (mag, phase): (Vec<f32>, Vec<f32>) = spec.data.iter().map(|c| (c.norm(), c.arg())).unzip();
+        let mag: Vec<f32> = spec.data.iter().map(|c| c.norm()).collect();
         let mut inference = 0.0;
         let mask = self.masks(&mag, 2 * spec.bins, spec.frames, 0, run, &mut inference, progress)?;
         self.inference_seconds = inference;
-        // `k * X_mag * exp(1j * X_phase)` with k = mask or 1 - mask
+        // `k * X` with k = mask or 1 - mask
         let masked = |inverse: bool| Spec {
             bins: spec.bins,
             frames: spec.frames,
-            data: mask
-                .iter()
-                .zip(&mag)
-                .zip(&phase)
-                .map(|((&k, &a), &ph)| Complex32::new(ph.cos(), ph.sin()) * ((if inverse { 1.0 - k } else { k }) * a))
-                .collect(),
+            data: spec.data.iter().zip(&mask).map(|(&c, &k)| c * if inverse { 1.0 - k } else { k }).collect(),
         };
         if deverber {
             let [l, r] = spec_to_wav(&masked(false), &m.param, true, None)?;
@@ -406,12 +395,13 @@ impl VrModel {
         } else {
             // spec_utils.spectrogram_to_wave_old, then match_array_shapes(wave, X) on [2, samples]
             let v = masked(true);
+            let stft_plan = Stft::new(DENOISER_N_FFT, DENOISER_HOP, Pad::Zeros);
             let fit = |mut w: Vec<f32>| {
                 w.resize(x.len(), 0.0);
                 w
             };
-            let l = fit(istft(&v, 0, DENOISER_N_FFT, DENOISER_HOP));
-            let r = fit(istft(&v, 1, DENOISER_N_FFT, DENOISER_HOP));
+            let l = fit(istft_with(&stft_plan, &v, 0));
+            let r = fit(istft_with(&stft_plan, &v, 1));
             Ok((Stereo { l, r }, None))
         }
     }
@@ -466,11 +456,8 @@ impl VrModel {
                 let t0 = (first + b) * roi;
                 for r in 0..rows {
                     let src = &result[(b * rows + r) * roi..][..roi];
-                    for (k, &v) in src.iter().enumerate() {
-                        if t0 + k < width {
-                            out[r * width + t0 + k] = v;
-                        }
-                    }
+                    let take = roi.min(width.saturating_sub(t0));
+                    out[r * width + t0..][..take].copy_from_slice(&src[..take]);
                 }
             }
             progress()?;
@@ -509,8 +496,7 @@ impl Spec {
 }
 
 /// librosa 0.9 `stft(y, n_fft, hop_length=hl)` (Hann, centred, zero padding).
-fn stft(x: &[f32], n_fft: usize, hl: usize) -> (usize, Vec<Complex32>) {
-    let s = Stft::new(n_fft, hl, Pad::Zeros);
+fn stft_with(s: &Stft, x: &[f32]) -> (usize, Vec<Complex32>) {
     let (bins, frames) = (s.bins(), s.frames(x.len()));
     let mut data = vec![Complex32::default(); bins * frames];
     let mut w = s.work();
@@ -523,9 +509,8 @@ fn stft(x: &[f32], n_fft: usize, hl: usize) -> (usize, Vec<Complex32>) {
 }
 
 /// librosa 0.9 `istft(spec, hop_length=hl)` of one channel.
-fn istft(spec: &Spec, ch: usize, n_fft: usize, hl: usize) -> Vec<f32> {
-    let s = Stft::new(n_fft, hl, Pad::Zeros);
-    let mut out = vec![0.0; hl * (spec.frames - 1)];
+fn istft_with(s: &Stft, spec: &Spec, ch: usize) -> Vec<f32> {
+    let mut out = vec![0.0; s.hop * (spec.frames - 1)];
     let mut w = s.work();
     s.inverse(spec.frames, &mut w, &mut out, |t, bins| {
         for (b, v) in bins.iter_mut().enumerate() {
@@ -538,21 +523,24 @@ fn istft(spec: &Spec, ch: usize, n_fft: usize, hl: usize) -> Vec<f32> {
 /// `spec_utils.wave_to_spectrogram`.
 fn wave_to_spectrogram(wave: &[Vec<f32>; 2], band: &Band, p: &ModelParam, vr51: bool) -> Spec {
     let [l, r] = wave;
-    let (left, right): (Vec<f32>, Vec<f32>) = if vr51 {
-        (l.clone(), r.clone())
+    let (left, right): (Cow<[f32]>, Cow<[f32]>) = if vr51 {
+        (Cow::Borrowed(l), Cow::Borrowed(r))
     } else if p.reverse {
-        (l.iter().rev().copied().collect(), r.iter().rev().copied().collect())
+        (Cow::Owned(l.iter().rev().copied().collect()), Cow::Owned(r.iter().rev().copied().collect()))
     } else if p.mid_side {
-        (l.iter().zip(r).map(|(a, b)| (a + b) / 2.0).collect(), l.iter().zip(r).map(|(a, b)| a - b).collect())
+        (Cow::Owned(l.iter().zip(r).map(|(a, b)| (a + b) / 2.0).collect()), Cow::Owned(l.iter().zip(r).map(|(a, b)| a - b).collect()))
     } else if p.mid_side_b2 {
-        (l.iter().zip(r).map(|(a, b)| b + a * 0.5).collect(), l.iter().zip(r).map(|(a, b)| a - b * 0.5).collect())
+        (Cow::Owned(l.iter().zip(r).map(|(a, b)| b + a * 0.5).collect()), Cow::Owned(l.iter().zip(r).map(|(a, b)| a - b * 0.5).collect()))
     } else {
-        (l.clone(), r.clone())
+        (Cow::Borrowed(l), Cow::Borrowed(r))
     };
-    let (frames, sl) = stft(&left, band.n_fft, band.hl);
-    let (_, sr) = stft(&right, band.n_fft, band.hl);
+    let s = Stft::new(band.n_fft, band.hl, Pad::Zeros);
+    let ((frames, mut data), (_, sr)) = std::thread::scope(|sc| {
+        let j = sc.spawn(|| stft_with(&s, &left));
+        let sr = stft_with(&s, &right);
+        (j.join().expect("vr stft thread panicked"), sr)
+    });
     let bins = band.n_fft / 2 + 1;
-    let mut data = sl;
     data.extend(sr);
     let mut spec = Spec { bins, frames, data };
     if vr51 {
@@ -577,8 +565,12 @@ fn convert_channels(spec: &mut Spec, band: &Band) {
 
 /// `spec_utils.spectrogram_to_wave`.
 fn spectrogram_to_wave(spec: &Spec, band: &Band, p: &ModelParam, vr51: bool) -> [Vec<f32>; 2] {
-    let wl = istft(spec, 0, band.n_fft, band.hl);
-    let wr = istft(spec, 1, band.n_fft, band.hl);
+    let s = Stft::new(band.n_fft, band.hl, Pad::Zeros);
+    let (wl, wr) = std::thread::scope(|sc| {
+        let j = sc.spawn(|| istft_with(&s, spec, 0));
+        let wr = istft_with(&s, spec, 1);
+        (j.join().expect("vr istft thread panicked"), wr)
+    });
     let zip = |f: &dyn Fn(f32, f32) -> f32, g: &dyn Fn(f32, f32) -> f32| {
         [wl.iter().zip(&wr).map(|(&a, &b)| f(a, b)).collect(), wl.iter().zip(&wr).map(|(&a, &b)| g(a, b)).collect()]
     };

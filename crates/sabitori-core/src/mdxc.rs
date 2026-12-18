@@ -10,6 +10,7 @@
 //! freely: the result does not change.
 
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     sync::mpsc::{channel, sync_channel},
     thread,
@@ -18,6 +19,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use ort::session::{RunOptions, Session};
+use realfft::num_complex::Complex32;
 use serde::{Deserialize, Serialize};
 use yojin::{
     guard::MemoryGuard,
@@ -810,11 +812,22 @@ struct Transform<'a> {
     demucs: Option<DemucsLayout>,
 }
 
+/// Frame tile size for cache-friendly spectrogram scatter/gather.
+const SPEC_TILE: usize = 16;
+
+/// One worker's buffers for [`Transform::inverse`].
+struct InverseWorker {
+    stft: StftWork,
+    wave: Vec<f32>,
+    tile: Vec<Complex32>,
+}
+
 /// One thread's buffers for a [`Transform`].
 struct TransformWork {
     stft: StftWork,
     seg: Vec<f32>,
-    wave: Vec<f32>,
+    tile: Vec<Complex32>,
+    workers: Vec<InverseWorker>,
 }
 
 impl<'a> Transform<'a> {
@@ -828,28 +841,68 @@ impl<'a> Transform<'a> {
     }
 }
 
+/// Flushes `count` buffered frames from `tile` (`[SPEC_TILE, bins]`) into
+/// `spec_ch` (`[bins, frames, 2]`) starting at frame `t_base`, tiled in
+/// `SPEC_TILE` frequency blocks for L1 locality.
+fn scatter_tile(tile: &[Complex32], bins: usize, frames: usize, t_base: usize, count: usize, norm: f32, spec_ch: &mut [f32]) {
+    for f0 in (0..bins).step_by(SPEC_TILE) {
+        let f1 = (f0 + SPEC_TILE).min(bins);
+        for f in f0..f1 {
+            let row = &mut spec_ch[(f * frames + t_base) * 2..][..count * 2];
+            for dt in 0..count {
+                let v = tile[dt * bins + f];
+                row[dt * 2] = v.re / norm;
+                row[dt * 2 + 1] = v.im / norm;
+            }
+        }
+    }
+}
+
+/// Gathers `count` frames starting at `t_base` from `y_ch` (`[bins, frames, 2]`)
+/// into `tile` (`[SPEC_TILE, bins]`), tiled in `SPEC_TILE` frequency blocks.
+fn gather_tile(y_ch: &[f32], bins: usize, frames: usize, t_base: usize, count: usize, norm: f32, tile: &mut [Complex32]) {
+    for f0 in (0..bins).step_by(SPEC_TILE) {
+        let f1 = (f0 + SPEC_TILE).min(bins);
+        for f in f0..f1 {
+            let row = &y_ch[(f * frames + t_base) * 2..][..count * 2];
+            for dt in 0..count {
+                tile[dt * bins + f] = Complex32::new(row[dt * 2] * norm, row[dt * 2 + 1] * norm);
+            }
+        }
+    }
+}
+
 impl ChunkPass for Transform<'_> {
     type Work = TransformWork;
 
     fn work(&self) -> TransformWork {
-        // demucs: the padded chunk in and the padded inverse out; else the chunk plus padRight in, the chunk out
+        // demucs: the padded chunk in and the padded inverse out; else the chunk plus padRight in
         let (seg, wave) = match self.demucs {
             Some(d) => (d.padded(self.chunk), d.padded(self.chunk)),
-            None => (self.chunk + self.pad_right, self.chunk),
+            None => (self.chunk + self.pad_right, 0),
         };
-        TransformWork { stft: self.stft.work(), seg: vec![0.0; seg], wave: vec![0.0; wave] }
+        let n_workers = (yojin::runtime::default_cpu_threads() / 2).clamp(1, self.stems * 2);
+        let workers = (0..n_workers)
+            .map(|_| InverseWorker {
+                stft: self.stft.work(),
+                wave: vec![0.0; wave],
+                tile: vec![Complex32::default(); SPEC_TILE * self.bins],
+            })
+            .collect();
+        TransformWork { stft: self.stft.work(), seg: vec![0.0; seg], tile: vec![Complex32::default(); SPEC_TILE * self.bins], workers }
     }
 
     fn forward(&self, x: &[f32], n: usize, w: &mut TransformWork, spec: &mut Vec<f32>) {
         let _span = profile::span("mdxc.stft");
         let (bins, frames, chunk, norm) = (self.bins, self.frames, self.chunk, self.norm);
-        let len = 2 * bins * frames * 2;
+        let ch_len = bins * frames * 2;
+        let len = 2 * ch_len;
         if let Some(d) = self.demucs {
             // `_spec`: pad1d(x, (pad, pad + extra), 'reflect'), centred frames, frames 2..2 + T; then the chunks' waveforms
             spec.resize(n * len + n * 2 * chunk, 0.0);
             let (specs, waves) = spec.split_at_mut(n * len);
             for (k, spec) in specs.chunks_exact_mut(len).enumerate() {
-                for c in 0..2 {
+                for (c, spec_ch) in spec.chunks_exact_mut(ch_len).enumerate() {
                     let x = &x[(k * 2 + c) * chunk..][..chunk];
                     let right = d.pad + d.extra;
                     for (i, v) in w.seg[..d.pad].iter_mut().enumerate() {
@@ -860,16 +913,23 @@ impl ChunkPass for Transform<'_> {
                         *v = x[chunk - 2 - i];
                     }
                     debug_assert_eq!(w.seg.len(), d.pad + chunk + right);
+                    let mut count = 0;
+                    let mut t_base = 0;
                     self.stft.forward(&w.seg, &mut w.stft, |t, b| {
                         if !(2..2 + frames).contains(&t) {
                             return;
                         }
-                        for (f, v) in b.iter().enumerate() {
-                            let at = ((c * bins + f) * frames + t - 2) * 2;
-                            spec[at] = v.re / norm;
-                            spec[at + 1] = v.im / norm;
+                        w.tile[count * bins..][..bins].copy_from_slice(b);
+                        count += 1;
+                        if count == SPEC_TILE {
+                            scatter_tile(&w.tile, bins, frames, t_base, count, norm, spec_ch);
+                            t_base += count;
+                            count = 0;
                         }
                     });
+                    if count > 0 {
+                        scatter_tile(&w.tile, bins, frames, t_base, count, norm, spec_ch);
+                    }
                 }
             }
             waves.copy_from_slice(&x[..n * 2 * chunk]);
@@ -878,16 +938,29 @@ impl ChunkPass for Transform<'_> {
         // Every element is written below; no need to clear what the buffer held.
         spec.resize(n * len, 0.0);
         for (k, spec) in spec.chunks_exact_mut(len).enumerate() {
-            for c in 0..2 {
-                w.seg[..chunk].copy_from_slice(&x[(k * 2 + c) * chunk..][..chunk]);
-                w.seg[chunk..].fill(0.0);
-                self.stft.forward(&w.seg, &mut w.stft, |t, b| {
-                    for (f, v) in b.iter().enumerate() {
-                        let at = ((c * bins + f) * frames + t) * 2;
-                        spec[at] = v.re / norm;
-                        spec[at + 1] = v.im / norm;
+            for (c, spec_ch) in spec.chunks_exact_mut(ch_len).enumerate() {
+                let src = &x[(k * 2 + c) * chunk..][..chunk];
+                let seg: &[f32] = if self.pad_right == 0 {
+                    src
+                } else {
+                    w.seg[..chunk].copy_from_slice(src);
+                    w.seg[chunk..].fill(0.0);
+                    &w.seg
+                };
+                let mut count = 0;
+                let mut t_base = 0;
+                self.stft.forward(seg, &mut w.stft, |_, b| {
+                    w.tile[count * bins..][..bins].copy_from_slice(b);
+                    count += 1;
+                    if count == SPEC_TILE {
+                        scatter_tile(&w.tile, bins, frames, t_base, count, norm, spec_ch);
+                        t_base += count;
+                        count = 0;
                     }
                 });
+                if count > 0 {
+                    scatter_tile(&w.tile, bins, frames, t_base, count, norm, spec_ch);
+                }
             }
         }
     }
@@ -895,52 +968,66 @@ impl ChunkPass for Transform<'_> {
     fn inverse(&self, y: &[f32], n: usize, w: &mut TransformWork, out: &mut [f32]) {
         let _span = profile::span("mdxc.istft");
         let (bins, frames, chunk, norm, stems) = (self.bins, self.frames, self.chunk, self.norm, self.stems);
-        let len = stems * 2 * bins * frames * 2;
-        if let Some(d) = self.demucs {
-            // `_ispec`: two zero frames on each side, the centred inverse at the padded length, the padding cropped;
-            // then HTDemucs.forward's `x = xt + x` with the stems' waveforms
-            let (specs, waves) = y.split_at(n * len);
-            for k in 0..n {
-                let y = &specs[k * len..][..len];
-                for s in 0..stems {
-                    for c in 0..2 {
-                        let base = (s * 2 + c) * bins * frames;
-                        self.stft.inverse(frames + 4, &mut w.stft, &mut w.wave, |t, b| {
-                            if !(2..2 + frames).contains(&t) {
-                                return;
-                            }
-                            for (f, v) in b.iter_mut().enumerate() {
-                                let at = ((base + f * frames) + t - 2) * 2;
-                                v.re = y[at] * norm;
-                                v.im = y[at + 1] * norm;
+        let ch_len = bins * frames * 2;
+        let len = stems * 2 * ch_len;
+        let n_sc = stems * 2;
+        let run_one = |worker: &mut InverseWorker, y_ch: &[f32], wave_xt: Option<&[f32]>, dst: &mut [f32]| {
+            if let Some(d) = self.demucs {
+                self.stft.inverse(frames + 4, &mut worker.stft, &mut worker.wave, |t, b| {
+                    if !(2..2 + frames).contains(&t) {
+                        return;
+                    }
+                    let te = t - 2;
+                    let slot = te % SPEC_TILE;
+                    if slot == 0 {
+                        gather_tile(y_ch, bins, frames, te, SPEC_TILE.min(frames - te), norm, &mut worker.tile);
+                    }
+                    b.copy_from_slice(&worker.tile[slot * bins..][..bins]);
+                });
+                let xt = wave_xt.expect("demucs waveform output");
+                for ((o, &t), &x) in dst.iter_mut().zip(xt).zip(&worker.wave[d.pad..]) {
+                    *o = t + x;
+                }
+            } else {
+                // `length = chunk`: SCNet's right padding dropped (`[..., :-p]`); Bandit's chunk runs past the last frame centre;
+                // SC-Former's left padding cropped (`y[..., pad_left:pad_left + length]`).
+                self.stft.inverse(frames, &mut worker.stft, dst, |t, b| {
+                    let slot = t % SPEC_TILE;
+                    if slot == 0 {
+                        gather_tile(y_ch, bins, frames, t, SPEC_TILE.min(frames - t), norm, &mut worker.tile);
+                    }
+                    b.copy_from_slice(&worker.tile[slot * bins..][..bins]);
+                });
+            }
+        };
+
+        let (specs, waves) = if self.demucs.is_some() { y.split_at(n * len) } else { (y, &[][..]) };
+        for k in 0..n {
+            let yk = &specs[k * len..][..len];
+            let out_k = &mut out[k * n_sc * chunk..][..n_sc * chunk];
+            if w.workers.len() <= 1 {
+                let worker = &mut w.workers[0];
+                for sc in 0..n_sc {
+                    let y_ch = &yk[sc * ch_len..][..ch_len];
+                    let xt = self.demucs.map(|_| &waves[(k * n_sc + sc) * chunk..][..chunk]);
+                    run_one(worker, y_ch, xt, &mut out_k[sc * chunk..][..chunk]);
+                }
+            } else {
+                let per_worker = n_sc.div_ceil(w.workers.len());
+                thread::scope(|s| {
+                    for (wi, (worker, out_part)) in w.workers.iter_mut().zip(out_k.chunks_mut(per_worker * chunk)).enumerate() {
+                        let sc0 = wi * per_worker;
+                        let count = out_part.len() / chunk;
+                        s.spawn(move || {
+                            for j in 0..count {
+                                let sc = sc0 + j;
+                                let y_ch = &yk[sc * ch_len..][..ch_len];
+                                let xt = self.demucs.map(|_| &waves[(k * n_sc + sc) * chunk..][..chunk]);
+                                run_one(worker, y_ch, xt, &mut out_part[j * chunk..][..chunk]);
                             }
                         });
-                        let at = ((k * stems + s) * 2 + c) * chunk;
-                        let xt = &waves[at..][..chunk];
-                        for ((o, t), x) in out[at..][..chunk].iter_mut().zip(xt).zip(&w.wave[d.pad..]) {
-                            *o = t + x;
-                        }
                     }
-                }
-            }
-            return;
-        }
-        for k in 0..n {
-            let y = &y[k * len..][..len];
-            for s in 0..stems {
-                for c in 0..2 {
-                    let base = (s * 2 + c) * bins * frames;
-                    // `length = chunk`: SCNet's right padding dropped (`[..., :-p]`); Bandit's chunk runs past the last frame centre;
-                    // SC-Former's left padding cropped (`y[..., pad_left:pad_left + length]`).
-                    self.stft.inverse(frames, &mut w.stft, &mut w.wave, |t, b| {
-                        for (f, v) in b.iter_mut().enumerate() {
-                            let at = ((base + f * frames) + t) * 2;
-                            v.re = y[at] * norm;
-                            v.im = y[at + 1] * norm;
-                        }
-                    });
-                    out[((k * stems + s) * 2 + c) * chunk..][..chunk].copy_from_slice(&w.wave);
-                }
+                });
             }
         }
     }
@@ -1029,8 +1116,11 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
     let border = c.border();
     let length_init = mix.len();
     let padded = length_init > 2 * border && border > 0;
-    let channels: [Vec<f32>; 2] =
-        if padded { [reflect_pad(&mix.l, border, border), reflect_pad(&mix.r, border, border)] } else { [mix.l.clone(), mix.r.clone()] };
+    let channels: [Cow<'_, [f32]>; 2] = if padded {
+        [Cow::Owned(reflect_pad(&mix.l, border, border)), Cow::Owned(reflect_pad(&mix.r, border, border))]
+    } else {
+        [Cow::Borrowed(&mix.l), Cow::Borrowed(&mix.r)]
+    };
     let len = channels[0].len();
     let starts: Vec<usize> = (0..len).step_by(step.max(1)).collect();
 
@@ -1051,7 +1141,7 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
     let (free_tx, free_rx) = channel::<Vec<f32>>();
     let (back_tx, back_rx) = channel::<Vec<f32>>();
 
-    let (result, counter) = thread::scope(|s| -> Result<_> {
+    let (mut result, counter) = thread::scope(|s| -> Result<_> {
         // Chunks of `chunk` samples every `step` (short ones reflect- or zero-padded), then `pass.forward`.
         s.spawn(move || {
             let mut w = pass.work();
@@ -1087,8 +1177,10 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
             let mut counter = vec![0.0f32; len];
             let mut out = Vec::new();
             for (group, y) in out_rx {
-                out.clear();
-                out.resize(group.len() * stems * 2 * chunk, 0.0);
+                let want = group.len() * stems * 2 * chunk;
+                if out.len() != want {
+                    out.resize(want, 0.0);
+                }
                 pass.inverse(&y, group.len(), &mut w, &mut out);
                 let _ = back_tx.send(y);
                 let _ola = profile::span("mdxc.ola");
@@ -1137,12 +1229,18 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
     })?;
 
     let (from, to) = if padded { (border, len - border) } else { (0, len) };
-    let mut sources = Vec::with_capacity(stems);
-    for s in 0..stems {
-        let [l, r] = [0, 1]
-            .map(|ch| result[s * 2 + ch][from..to].iter().zip(&counter[from..to]).map(|(v, n)| v / n.max(1e-10)).collect::<Vec<f32>>());
-        sources.push(Stereo { l, r });
+    let out_len = to - from;
+    for ch in &mut result {
+        for (v, &n) in ch[from..to].iter_mut().zip(&counter[from..to]) {
+            *v /= n.max(1e-10);
+        }
+        if from > 0 {
+            ch.copy_within(from..to, 0);
+        }
+        ch.truncate(out_len);
     }
+    let mut it = result.into_iter();
+    let sources: Vec<Stereo> = (0..stems).map(|_| Stereo { l: it.next().unwrap(), r: it.next().unwrap() }).collect();
     Ok(sources)
 }
 

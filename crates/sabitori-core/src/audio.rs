@@ -58,9 +58,10 @@ pub struct Decoded {
 /// Decodes the default audio track of `path`.
 pub fn decode(path: &Path) -> Result<Decoded> {
     let mut channels: Vec<Vec<f32>> = Vec::new();
-    let sample_rate = decode_each(path, |n_ch, planar| {
+    let sample_rate = decode_each_with_hint(path, |n_ch, planar, n_frames| {
         if channels.is_empty() {
-            channels = vec![Vec::new(); n_ch];
+            let cap = n_frames.filter(|&n| n <= (1 << 28)).unwrap_or(0) as usize;
+            channels = (0..n_ch).map(|_| Vec::with_capacity(cap)).collect();
         }
         let frames = planar.len() / n_ch;
         for (c, ch) in channels.iter_mut().enumerate() {
@@ -74,6 +75,10 @@ pub fn decode(path: &Path) -> Result<Decoded> {
 /// holding the file: `each(channels, planar)` gets every packet's samples,
 /// channel after channel. Returns the sample rate.
 pub fn decode_each(path: &Path, mut each: impl FnMut(usize, &[f32])) -> Result<u32> {
+    decode_each_with_hint(path, |n_ch, planar, _| each(n_ch, planar))
+}
+
+fn decode_each_with_hint(path: &Path, mut each: impl FnMut(usize, &[f32], Option<u64>)) -> Result<u32> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -122,7 +127,7 @@ pub fn decode_each(path: &Path, mut each: impl FnMut(usize, &[f32])) -> Result<u
         };
         sb.copy_planar_ref(decoded);
         total += (sb.len() / n_ch) as u64;
-        each(n_ch, sb.samples());
+        each(n_ch, sb.samples(), params.n_frames);
     }
     ensure!(total > 0, "{}: no audio samples", path.display());
     Ok(sample_rate)
@@ -150,12 +155,9 @@ pub fn to_stereo(decoded: Decoded) -> Result<(Stereo, u32)> {
 /// resampy 0.2's `kaiser_best`, then pads to `ceil(len * to / from)` samples.
 pub fn resample(input: &Stereo, from: u32, to: u32) -> Result<Stereo> {
     ensure!(from > 0 && to > 0, "sample rates must be positive");
-    let [l, r] = std::thread::scope(|s| {
-        input
-            .channels()
-            .map(|c| s.spawn(move || crate::resample::resampy(c, from, to, crate::resample::Kaiser::Best)))
-            .map(|j| j.join().expect("resample thread"))
-    });
+    let mut out = crate::resample::resampy_channels(&input.channels(), from, to, crate::resample::Kaiser::Best);
+    let r = out.pop().expect("stereo");
+    let l = out.pop().expect("stereo");
     Ok(Stereo { l, r })
 }
 

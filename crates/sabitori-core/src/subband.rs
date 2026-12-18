@@ -33,12 +33,15 @@ pub(crate) struct Analytic {
     inv: Arc<dyn ComplexToReal<f64>>,
 }
 
-/// One thread's buffers for an [`Analytic`].
-pub(crate) struct AnalyticWork {
+/// One channel's buffers for [`Analytic::hilbert`].
+struct AnalyticBuf {
     wave: Vec<f64>,
     spec: Vec<Complex64>,
     scratch: Vec<Complex64>,
 }
+
+/// One thread's buffers for an [`Analytic`] (one per stereo channel).
+pub(crate) struct AnalyticWork([AnalyticBuf; 2]);
 
 impl Analytic {
     pub(crate) fn new(sb: &ManifestSubband, chunk: usize, stems: usize) -> Result<Self> {
@@ -60,7 +63,7 @@ impl Analytic {
 
     /// Imaginary part of `x`'s analytic signal into `w.wave`: the Hilbert transform,
     /// spectrum `-j X[f]` on bins `1..L/2`, zero at DC and Nyquist. (The real part is `x`.)
-    fn hilbert(&self, x: &[f32], w: &mut AnalyticWork) {
+    fn hilbert(&self, x: &[f32], w: &mut AnalyticBuf) {
         let n = self.chunk;
         for (d, &s) in w.wave.iter_mut().zip(x) {
             *d = f64::from(s);
@@ -81,7 +84,9 @@ impl ChunkPass for Analytic {
 
     fn work(&self) -> AnalyticWork {
         let scratch = self.fwd.get_scratch_len().max(self.inv.get_scratch_len());
-        AnalyticWork { wave: vec![0.0; self.chunk], spec: self.fwd.make_output_vec(), scratch: vec![Complex64::default(); scratch] }
+        let buf =
+            || AnalyticBuf { wave: vec![0.0; self.chunk], spec: self.fwd.make_output_vec(), scratch: vec![Complex64::default(); scratch] };
+        AnalyticWork([buf(), buf()])
     }
 
     fn forward(&self, x: &[f32], n: usize, w: &mut AnalyticWork, input: &mut Vec<f32>) {
@@ -90,18 +95,27 @@ impl ChunkPass for Analytic {
         let frames = chunk / factor;
         // Every element is written below.
         input.resize(n * 2 * 2 * chunk, 0.0);
-        for k in 0..n {
-            for c in 0..2 {
-                let x = &x[(k * 2 + c) * chunk..][..chunk];
-                self.hilbert(x, w);
-                let base = (k * 2 + c) * 2 * chunk;
-                let (re, im) = input[base..base + 2 * chunk].split_at_mut(chunk);
-                for (i, (&r, &h)) in x.iter().zip(&w.wave).enumerate() {
-                    let at = (i % factor) * frames + i / factor;
-                    re[at] = r;
-                    im[at] = h as f32;
+        let [w0, w1] = &mut w.0;
+        for (k, chunk_out) in input[..n * 4 * chunk].chunks_exact_mut(4 * chunk).enumerate() {
+            let x0 = &x[k * 2 * chunk..][..chunk];
+            let x1 = &x[(k * 2 + 1) * chunk..][..chunk];
+            let (out0, out1) = chunk_out.split_at_mut(2 * chunk);
+            let run_ch = |xc: &[f32], buf: &mut AnalyticBuf, out: &mut [f32]| {
+                self.hilbert(xc, buf);
+                let (re, im) = out.split_at_mut(chunk);
+                for t1 in 0..frames {
+                    for t2 in 0..factor {
+                        let i = t1 * factor + t2;
+                        let at = t2 * frames + t1;
+                        re[at] = xc[i];
+                        im[at] = buf.wave[i] as f32;
+                    }
                 }
-            }
+            };
+            std::thread::scope(|s| {
+                s.spawn(|| run_ch(x0, w0, out0));
+                run_ch(x1, w1, out1);
+            });
         }
     }
 

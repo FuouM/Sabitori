@@ -137,29 +137,70 @@ fn frames<'a>(channels: &'a [&'a [f32]]) -> impl Iterator<Item = f32> + 'a {
 fn write_wav(path: &Path, channels: &[&[f32]], sample_rate: u32, bits: u16) -> Result<()> {
     let bytes = (bits / 8) as usize;
     let n_ch = channels.len();
-    let data_len = channels[0].len() * n_ch * bytes;
+    let n_frames = channels[0].len();
+    let data_len = n_frames * n_ch * bytes;
     let data_len32 = u32::try_from(data_len).context("WAV is limited to 4 GB of samples")?;
-    let mut buf = Vec::with_capacity(44 + data_len);
-    buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&(36 + data_len32).to_le_bytes());
-    buf.extend_from_slice(b"WAVEfmt ");
-    buf.extend_from_slice(&16u32.to_le_bytes());
-    buf.extend_from_slice(&(if bits == 32 { 3u16 } else { 1u16 }).to_le_bytes());
-    buf.extend_from_slice(&(n_ch as u16).to_le_bytes());
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    buf.extend_from_slice(&(sample_rate * (n_ch * bytes) as u32).to_le_bytes());
-    buf.extend_from_slice(&((n_ch * bytes) as u16).to_le_bytes());
-    buf.extend_from_slice(&bits.to_le_bytes());
-    buf.extend_from_slice(b"data");
-    buf.extend_from_slice(&data_len32.to_le_bytes());
-    for v in frames(channels) {
-        match bits {
-            32 => buf.extend_from_slice(&v.to_le_bytes()),
-            24 => buf.extend_from_slice(&to_int(v, 24).to_le_bytes()[..3]),
-            _ => buf.extend_from_slice(&(to_int(v, 16) as i16).to_le_bytes()),
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36 + data_len32).to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&(if bits == 32 { 3u16 } else { 1u16 }).to_le_bytes());
+    header[22..24].copy_from_slice(&(n_ch as u16).to_le_bytes());
+    header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    header[28..32].copy_from_slice(&(sample_rate * (n_ch * bytes) as u32).to_le_bytes());
+    header[32..34].copy_from_slice(&((n_ch * bytes) as u16).to_le_bytes());
+    header[34..36].copy_from_slice(&bits.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_len32.to_le_bytes());
+
+    let mut out = BufWriter::with_capacity(256 * 1024, File::create(path)?);
+    out.write_all(&header)?;
+
+    const BLOCK: usize = 4096;
+    let mut buf = Vec::with_capacity(BLOCK * n_ch * bytes);
+    for start in (0..n_frames).step_by(BLOCK) {
+        let end = (start + BLOCK).min(n_frames);
+        buf.clear();
+        match (bits, channels) {
+            (32, [c0]) => {
+                for &v in &c0[start..end] {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            (32, [c0, c1]) => {
+                for (&l, &r) in c0[start..end].iter().zip(&c1[start..end]) {
+                    buf.extend_from_slice(&l.to_le_bytes());
+                    buf.extend_from_slice(&r.to_le_bytes());
+                }
+            }
+            (24, [c0]) => {
+                for &v in &c0[start..end] {
+                    buf.extend_from_slice(&to_int(v, 24).to_le_bytes()[..3]);
+                }
+            }
+            (24, [c0, c1]) => {
+                for (&l, &r) in c0[start..end].iter().zip(&c1[start..end]) {
+                    buf.extend_from_slice(&to_int(l, 24).to_le_bytes()[..3]);
+                    buf.extend_from_slice(&to_int(r, 24).to_le_bytes()[..3]);
+                }
+            }
+            (_, [c0]) => {
+                for &v in &c0[start..end] {
+                    buf.extend_from_slice(&(to_int(v, 16) as i16).to_le_bytes());
+                }
+            }
+            (_, [c0, c1]) => {
+                for (&l, &r) in c0[start..end].iter().zip(&c1[start..end]) {
+                    buf.extend_from_slice(&(to_int(l, 16) as i16).to_le_bytes());
+                    buf.extend_from_slice(&(to_int(r, 16) as i16).to_le_bytes());
+                }
+            }
+            _ => unreachable!("checked in write_channels"),
         }
+        out.write_all(&buf)?;
     }
-    std::fs::write(path, buf)?;
+    out.flush()?;
     Ok(())
 }
 
@@ -239,5 +280,29 @@ mod tests {
         let x: [f32; 12] = [0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 1.5 / 32767.0, -0.5 / 32767.0, -2.5 / 32767.0, 0.3, -0.3, -0.7];
         let want = [16384, -16384, 32767, -32768, 32767, -32768, 1, -1, -3, 9830, -9831, -22938];
         assert_eq!(x.map(|v| to_int(v, 16)), want);
+    }
+
+    #[test]
+    fn streaming_wav_matches_expected_bytes() {
+        let dir = std::env::temp_dir().join(format!("sabitori_wav_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let l: Vec<f32> = (0..5000).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+        let r: Vec<f32> = (0..5000).map(|i| ((i * 6271) % 1000) as f32 / 1000.0 - 0.5).collect();
+        for bits in [16u16, 24, 32] {
+            for mono in [true, false] {
+                let path = dir.join(format!("t_{bits}_{mono}.wav"));
+                let chs: Vec<&[f32]> = if mono { vec![&l] } else { vec![&l, &r] };
+                write_channels(&path, &chs, 44_100, OutputFormat::Wav { bits }).unwrap();
+                let got = std::fs::read(&path).unwrap();
+                let bytes = (bits / 8) as usize;
+                let data_len = l.len() * chs.len() * bytes;
+                assert_eq!(got.len(), 44 + data_len);
+                assert_eq!(&got[0..4], b"RIFF");
+                assert_eq!(&got[8..16], b"WAVEfmt ");
+                assert_eq!(&got[36..40], b"data");
+                assert_eq!(u32::from_le_bytes(got[40..44].try_into().unwrap()) as usize, data_len);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

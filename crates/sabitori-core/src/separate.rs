@@ -413,7 +413,7 @@ struct ModelKey {
 }
 
 enum Loaded {
-    Mdx(MdxModel),
+    Mdx(Box<MdxModel>),
     Mdxc(Box<MdxcModel>),
     Vr(Box<VrModel>),
     Apollo(Box<ApolloModel>),
@@ -546,8 +546,12 @@ impl Separator {
         let (native, rate) = audio::to_stereo(decoded)?;
         let audio_seconds = native.len() as f64 / rate as f64;
         let model_rate = recipe_rate(&job.recipe)?;
-        let mix = if rate == model_rate { native.clone() } else { audio::resample(&native, rate, model_rate)? };
-        let src = Source { mix, rate: model_rate, native: Some((native, rate)) };
+        let (mix, native) = if rate == model_rate {
+            (native, Native::SameAsMix)
+        } else {
+            (audio::resample(&native, rate, model_rate)?, Native::Resampled(native, rate))
+        };
+        let src = Source { mix, rate: model_rate, native };
         drop(decode);
         run.timings.decode = started.elapsed().as_secs_f64();
         run.checkpoint()?;
@@ -582,7 +586,7 @@ impl Separator {
             info.primary = stem.clone();
         }
         if info.kind == Kind::Apollo {
-            let restored = match self.run_model(run, model, StepRole::Main, src)? {
+            let restored = match self.run_model(run, model, StepRole::Main, src, StemChoice::Both)? {
                 Raw::Apollo(a) => a,
                 _ => unreachable!("Apollo model"),
             };
@@ -611,16 +615,23 @@ impl Separator {
 
         let outs = self.main_stems(run, &info, src, Role::Main { primary_only, secondary_only })?;
         // write_audio of a main model: every stem saved under its own name
-        let mut sources: Vec<(String, Stereo)> = Vec::with_capacity(outs.len());
+        let mut sources: Vec<(String, Stereo)> = Vec::with_capacity(if split.is_some() { outs.len() } else { 0 });
         for out in outs {
             let no_vocal_save = inst_only && [VOCALS, BACKING, LEAD].contains(&out.name.as_str());
             let do_not_save_inst = save_vocal_only && sec_bv_rebalance && out.name == INSTRUMENTAL;
             let mut audio = out.audio;
             if !no_vocal_save && !do_not_save_inst {
                 let path = run.stem_path(&format!("{}_({})", run.base, out.name));
-                self.save_with_message(run, &out.name, path, &mut audio)?;
+                if split.is_some() {
+                    self.save_with_message(run, &out.name, path, &mut audio)?;
+                    sources.push((out.name, audio));
+                } else {
+                    self.deverb_and_normalize(run, &out.name, &path, &mut audio)?;
+                    run.outputs.push((StemFile { stem: out.name, path }, audio));
+                }
+            } else if split.is_some() {
+                sources.push((out.name, audio));
             }
-            sources.push((out.name, audio));
         }
 
         // process_vocal_split_chain
@@ -666,7 +677,7 @@ impl Separator {
             (true, false) | (false, true) => LEAD,
         };
         let secondary = if primary == LEAD { BACKING } else { LEAD };
-        let src = Source { mix: vocal_source, rate: src_rate, native: None };
+        let src = Source { mix: vocal_source, rate: src_rate, native: Native::InMemoryStem };
         let outs = self.model_stems(run, info, &src, Role::Split { primary, secondary }, StepRole::VocalSplit)?;
         let save_inst = vs.save_inst && inst.is_some();
         let rebalanced = rate > 0.0;
@@ -714,11 +725,7 @@ impl Separator {
         self.save_with_message(run, label, path, &mut sum)
     }
 
-    /// `save_with_message`: the deverbed and reverb stems first (when the
-    /// stem's label is chosen), then the stem, each normalized when asked
-    /// (UVR's `normalize` scales the array in place, so the caller's copy is
-    /// the normalized one too).
-    fn save_with_message(&mut self, run: &mut FileRun, label: &str, path: PathBuf, audio: &mut Stereo) -> Result<()> {
+    fn deverb_and_normalize(&mut self, run: &mut FileRun, label: &str, path: &Path, audio: &mut Stereo) -> Result<()> {
         if let Some(d) = run.job.chain.deverb.as_ref().filter(|d| d.stems.matches(label)) {
             let (deverbed, reverb) = self.denoise(run, &d.model, audio, true)?;
             let reverb = reverb.expect("the deverber returns the reverb");
@@ -733,6 +740,15 @@ impl Separator {
             run.save(&format!("{label} (Reverb Only)"), rp, reverb);
         }
         ensemble::normalize(audio, run.job.normalize);
+        Ok(())
+    }
+
+    /// `save_with_message`: the deverbed and reverb stems first (when the
+    /// stem's label is chosen), then the stem, each normalized when asked
+    /// (UVR's `normalize` scales the array in place, so the caller's copy is
+    /// the normalized one too).
+    fn save_with_message(&mut self, run: &mut FileRun, label: &str, path: PathBuf, audio: &mut Stereo) -> Result<()> {
+        self.deverb_and_normalize(run, label, &path, audio)?;
         run.outputs.push((StemFile { stem: label.to_owned(), path }, audio.clone()));
         Ok(())
     }
@@ -861,7 +877,12 @@ impl Separator {
     /// One model's stems for `role` (UVR's `seperate` before `final_process`),
     /// with the denoise model applied inside the MDX demix as UVR does.
     fn model_stems(&mut self, run: &mut FileRun, info: &ModelInfo, src: &Source, role: Role, step: StepRole) -> Result<Vec<Out>> {
-        let mut raw = self.run_model(run, &info.path, step, src)?;
+        let vr_stems = match role {
+            Role::Main { primary_only: true, secondary_only: false } => StemChoice::Primary,
+            Role::Main { primary_only: false, secondary_only: true } => StemChoice::Secondary,
+            _ => StemChoice::Both,
+        };
+        let mut raw = self.run_model(run, &info.path, step, src, vr_stems)?;
         if let Some(denoiser) = &run.job.chain.denoise_model {
             self.denoise_raw(run, denoiser, info, &mut raw, &src.mix)?;
         }
@@ -979,7 +1000,7 @@ impl Separator {
             Kind::Mdx => {
                 let m = MdxModel::load(&self.rt, path, s, job.options.mdx.batch, budget)?;
                 (run.events)(Event::Planned { estimate: m.estimate, budget, runs_per_chunk: 1, batch: Some(m.batch) });
-                Loaded::Mdx(m)
+                Loaded::Mdx(Box::new(m))
             }
         };
         drop(load);
@@ -1020,7 +1041,7 @@ impl Separator {
     }
 
     /// Runs the model at `path` on `src`: its raw output before UVR's stem logic.
-    fn run_model(&mut self, run: &mut FileRun, path: &Path, role: StepRole, src: &Source) -> Result<Raw> {
+    fn run_model(&mut self, run: &mut FileRun, path: &Path, role: StepRole, src: &Source, vr_stems: StemChoice) -> Result<Raw> {
         let kind = model_kind(path);
         self.load(run, path, kind)?;
         let job = run.job;
@@ -1031,8 +1052,9 @@ impl Separator {
         // VR reads files at each band's rate; an in-memory stem goes through a WAV in the output's depth first
         // (`spec_utils.write_array_to_mem`).
         let vr_input: (Cow<Stereo>, u32) = match &src.native {
-            Some((a, r)) => (Cow::Borrowed(a), *r),
-            None => {
+            Native::SameAsMix => (Cow::Borrowed(&src.mix), src.rate),
+            Native::Resampled(a, r) => (Cow::Borrowed(a), *r),
+            Native::InMemoryStem => {
                 let mut q = src.mix.clone();
                 encode::quantize(&mut q, job.format);
                 (Cow::Owned(q), MODEL_RATE)
@@ -1074,7 +1096,7 @@ impl Separator {
                 (Raw::Mdxc(mdxc_sources(man.target_instrument.as_deref(), &src.mix, graph)), m.inference_seconds)
             }
             Loaded::Vr(m) => {
-                let stems = m.separate(&vr_input.0, vr_input.1, &opts.vr, StemChoice::Both, ro, &mut progress)?;
+                let stems = m.separate(&vr_input.0, vr_input.1, &opts.vr, vr_stems, ro, &mut progress)?;
                 (Raw::Vr(stems), m.inference_seconds)
             }
             Loaded::Apollo(m) => (Raw::Apollo(m.restore(&src.mix, opts.apollo_overlap, ro, &mut progress)?), m.inference_seconds),
@@ -1177,13 +1199,22 @@ impl<'a> FileRun<'a> {
     }
 }
 
+enum Native {
+    /// File input already at `Source::rate` — borrow `Source::mix` without cloning.
+    SameAsMix,
+    /// File input at a different sample rate than `Source::rate`.
+    Resampled(Stereo, u32),
+    /// In-memory chain stem (vocal split, etc.) — quantize for VR as UVR's `write_array_to_mem`.
+    InMemoryStem,
+}
+
 /// The input of a model step: the mix at the models' rate (`rate`), and for a
 /// file the audio at its own rate (VR loads each band from the file at the
 /// band's rate).
 struct Source {
     mix: Stereo,
     rate: u32,
-    native: Option<(Stereo, u32)>,
+    native: Native,
 }
 
 /// The rate every model of `recipe` runs at (MDX-C: the manifest's `sampleRate`, else 44.1 kHz): the job's
@@ -1299,7 +1330,12 @@ fn stems(info: &ModelInfo, raw: Raw, mix: &Stereo, role: Role, invert_spec: bool
             pair(p, source, s, secondary, true)
         }
         Raw::Vr(mut v) => {
-            ensure!(v.len() == 2, "VR model returned {} stems", v.len());
+            ensure!(matches!(v.len(), 1 | 2), "VR model returned {} stems", v.len());
+            if v.len() == 1 {
+                let (name, audio) = v.pop().expect("one stem");
+                let stem_role = if secondary_only { StemRole::Secondary } else { StemRole::Primary };
+                return Ok(vec![Out { name, audio, role: stem_role }]);
+            }
             let (s_name, s) = v.pop().expect("two stems");
             let (p_name, p) = v.pop().expect("two stems");
             let (p_name, s_name) = match role {

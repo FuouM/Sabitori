@@ -38,10 +38,24 @@ impl Kaiser {
 pub fn resampy(x: &[f32], from: u32, to: u32, filter: Kaiser) -> Vec<f32> {
     let ratio = to as f64 / from as f64;
     let table = KaiserTable::new(filter, ratio);
+    resampy_with_table(x, ratio, &table, true)
+}
+
+/// resampy 0.2.2 `resample` for multiple channels sharing one [`KaiserTable`].
+pub fn resampy_channels(channels: &[&[f32]], from: u32, to: u32, filter: Kaiser) -> Vec<Vec<f32>> {
+    let ratio = to as f64 / from as f64;
+    let table = &KaiserTable::new(filter, ratio);
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = channels.iter().map(|&c| s.spawn(move || resampy_with_table(c, ratio, table, channels.len() == 1))).collect();
+        jobs.into_iter().map(|j| j.join().expect("resample thread")).collect()
+    })
+}
+
+fn resampy_with_table(x: &[f32], ratio: f64, table: &KaiserTable, full_threads: bool) -> Vec<f32> {
     // resampy produces int(len * ratio) samples; librosa's fix_length pads to the ceiling.
     let produced = (x.len() as f64 * ratio) as usize;
     let mut y = vec![0.0; (x.len() as f64 * ratio).ceil() as usize];
-    table.apply(x, &mut y[..produced], ratio);
+    table.apply(x, &mut y[..produced], ratio, full_threads);
     y
 }
 
@@ -79,40 +93,58 @@ impl KaiserTable {
     }
 
     /// resampy 0.2 `resample_f`, one channel; accumulates in f32 like resampy on f32 input.
-    fn apply(&self, x: &[f32], y: &mut [f32], ratio: f64) {
+    fn apply(&self, x: &[f32], y: &mut [f32], ratio: f64, full_threads: bool) {
+        if y.is_empty() {
+            return;
+        }
         let scale = ratio.min(1.0);
         let time_increment = 1.0 / ratio;
         let index_step = (scale * Self::TABLE as f64) as usize;
         let nwin = self.win.len();
         let n_orig = x.len();
-        let mut time_register = 0.0f64;
-        for out in y.iter_mut() {
-            let n = time_register as usize;
-            let mut acc = 0.0f32;
-            // Left wing: x[n], x[n-1], ...
-            let frac = scale * (time_register - n as f64);
-            let index_frac = frac * Self::TABLE as f64;
-            let offset = index_frac as usize;
-            let eta = index_frac - offset as f64;
-            let i_max = (n + 1).min((nwin - offset) / index_step);
-            for i in 0..i_max {
-                let at = offset + i * index_step;
-                let weight = self.win[at] + eta * self.delta[at];
-                acc = (acc as f64 + weight * x[n - i] as f64) as f32;
+        let max_threads =
+            if full_threads { yojin::runtime::default_cpu_threads() / 2 } else { (yojin::runtime::default_cpu_threads() / 4).max(1) };
+        let parts = max_threads.clamp(1, y.len().div_ceil(PARALLEL_MIN).max(1));
+        let len = y.len().div_ceil(parts).max(1);
+        let run_chunk = |chunk_start: usize, part: &mut [f32]| {
+            let mut time_register = chunk_start as f64 * time_increment;
+            for out in part.iter_mut() {
+                let n = time_register as usize;
+                let mut acc = 0.0f32;
+                // Left wing: x[n], x[n-1], ...
+                let frac = scale * (time_register - n as f64);
+                let index_frac = frac * Self::TABLE as f64;
+                let offset = index_frac as usize;
+                let eta = index_frac - offset as f64;
+                let i_max = (n + 1).min((nwin - offset) / index_step);
+                for i in 0..i_max {
+                    let at = offset + i * index_step;
+                    let weight = self.win[at] + eta * self.delta[at];
+                    acc = (acc as f64 + weight * x[n - i] as f64) as f32;
+                }
+                // Right wing: x[n+1], x[n+2], ...
+                let frac = scale - frac;
+                let index_frac = frac * Self::TABLE as f64;
+                let offset = index_frac as usize;
+                let eta = index_frac - offset as f64;
+                let k_max = (n_orig - n - 1).min((nwin - offset) / index_step);
+                for k in 0..k_max {
+                    let at = offset + k * index_step;
+                    let weight = self.win[at] + eta * self.delta[at];
+                    acc = (acc as f64 + weight * x[n + k + 1] as f64) as f32;
+                }
+                *out = acc;
+                time_register += time_increment;
             }
-            // Right wing: x[n+1], x[n+2], ...
-            let frac = scale - frac;
-            let index_frac = frac * Self::TABLE as f64;
-            let offset = index_frac as usize;
-            let eta = index_frac - offset as f64;
-            let k_max = (n_orig - n - 1).min((nwin - offset) / index_step);
-            for k in 0..k_max {
-                let at = offset + k * index_step;
-                let weight = self.win[at] + eta * self.delta[at];
-                acc = (acc as f64 + weight * x[n + k + 1] as f64) as f32;
-            }
-            *out = acc;
-            time_register += time_increment;
+        };
+        if parts == 1 {
+            run_chunk(0, y);
+        } else {
+            std::thread::scope(|s| {
+                for (k, part) in y.chunks_mut(len).enumerate() {
+                    s.spawn(move || run_chunk(k * len, part));
+                }
+            });
         }
     }
 }
@@ -129,6 +161,74 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
+/// Pre-built `scipy.signal.resample_poly` filter, de-interleaved into `up`
+/// contiguous phase sub-filters so the inner loop has no integer divisions.
+struct PolyFilter {
+    up: usize,
+    down: usize,
+    n_pre_remove: usize,
+    phases: Vec<Vec<f64>>,
+}
+
+impl PolyFilter {
+    fn new(from: u32, to: u32) -> Self {
+        let g = gcd(from as u64, to as u64);
+        let (up, down) = ((to as u64 / g) as usize, (from as u64 / g) as usize);
+        if up == 1 && down == 1 {
+            return Self { up, down, n_pre_remove: 0, phases: Vec::new() };
+        }
+        let max_rate = up.max(down);
+        let half_len = 10 * max_rate;
+        let h = firwin_kaiser(2 * half_len + 1, 1.0 / max_rate as f64, 5.0);
+        let h: Vec<f64> = h.iter().map(|v| v * up as f64).collect();
+        // resample_poly: pre-pad the filter so output samples sit at its centre.
+        let n_pre_pad = down - half_len % down;
+        let n_pre_remove = (half_len + n_pre_pad) / down;
+        let mut hp = vec![0.0; n_pre_pad];
+        hp.extend_from_slice(&h);
+        let phases = (0..up).map(|p| hp[p..].iter().step_by(up).copied().collect()).collect();
+        Self { up, down, n_pre_remove, phases }
+    }
+
+    fn apply(&self, x: &[f32]) -> Vec<f32> {
+        if self.up == 1 && self.down == 1 {
+            return x.to_vec();
+        }
+        let n_in = x.len();
+        let n_out = (n_in * self.up).div_ceil(self.down);
+        let mut y = vec![0.0f32; n_out];
+        if n_in == 0 {
+            return y;
+        }
+        let sample = |m: usize| {
+            let t = m * self.down;
+            let p = t % self.up;
+            let i0 = (t - p) / self.up;
+            let phase = &self.phases[p];
+            let k_start = (i0 + 1).saturating_sub(n_in);
+            let k_end = (i0 + 1).min(phase.len());
+            let mut acc = 0.0f64;
+            for k in k_start..k_end {
+                acc += phase[k] * x[i0 - k] as f64;
+            }
+            acc as f32
+        };
+        let parts = (yojin::runtime::default_cpu_threads() / 2).clamp(1, n_out.div_ceil(PARALLEL_MIN).max(1));
+        let len = n_out.div_ceil(parts).max(1);
+        std::thread::scope(|s| {
+            for (k, part) in y.chunks_mut(len).enumerate() {
+                let sample = &sample;
+                s.spawn(move || {
+                    for (o, v) in part.iter_mut().enumerate() {
+                        *v = sample(self.n_pre_remove + k * len + o);
+                    }
+                });
+            }
+        });
+        y
+    }
+}
+
 /// `scipy.signal.resample_poly(x, up, down)` (window ('kaiser', 5.0), zero
 /// padding) after librosa reduces `to / from` by their gcd; output length
 /// `ceil(len * up / down)`. The filter is `firwin(20 * max(up, down) + 1,
@@ -136,50 +236,7 @@ fn bessel_i0(x: f64) -> f64 {
 /// sample is its own sum, so long outputs are split across half the CPU
 /// threads ([`librosa_resample`] runs the two channels side by side).
 pub fn poly(x: &[f32], from: u32, to: u32) -> Vec<f32> {
-    let g = gcd(from as u64, to as u64);
-    let (up, down) = ((to as u64 / g) as usize, (from as u64 / g) as usize);
-    if up == 1 && down == 1 {
-        return x.to_vec();
-    }
-    let max_rate = up.max(down);
-    let half_len = 10 * max_rate;
-    let h = firwin_kaiser(2 * half_len + 1, 1.0 / max_rate as f64, 5.0);
-    let h: Vec<f64> = h.iter().map(|v| v * up as f64).collect();
-    // resample_poly: pre-pad the filter so output samples sit at its centre.
-    let n_pre_pad = down - half_len % down;
-    let n_pre_remove = (half_len + n_pre_pad) / down;
-    let n_out = (x.len() * up).div_ceil(down);
-    let mut hp = vec![0.0; n_pre_pad];
-    hp.extend_from_slice(&h);
-    // upfirdn: y[m] = sum_j hp[j] * xu[m * down - j], xu = x upsampled by zero insertion.
-    let n_in = x.len();
-    let sample = |m: usize| {
-        let t = m * down;
-        let mut acc = 0.0f64;
-        let mut j = t % up;
-        while j < hp.len() && j <= t {
-            let i = (t - j) / up;
-            if i < n_in {
-                acc += hp[j] * x[i] as f64;
-            }
-            j += up;
-        }
-        acc as f32
-    };
-    let mut y = vec![0.0f32; n_out];
-    let parts = (yojin::runtime::default_cpu_threads() / 2).clamp(1, n_out.div_ceil(PARALLEL_MIN).max(1));
-    let len = n_out.div_ceil(parts).max(1);
-    std::thread::scope(|s| {
-        for (k, part) in y.chunks_mut(len).enumerate() {
-            let sample = &sample;
-            s.spawn(move || {
-                for (o, v) in part.iter_mut().enumerate() {
-                    *v = sample(n_pre_remove + k * len + o);
-                }
-            });
-        }
-    });
-    y
+    PolyFilter::new(from, to).apply(x)
 }
 
 /// Output samples per thread below which [`poly`] stays on one thread.
@@ -223,18 +280,19 @@ pub fn librosa_resample(channels: &[Vec<f32>], from: u32, to: u32, res_type: &st
     if let Some(c) = samplerate::Converter::from_res_type(res_type) {
         return samplerate::resample(channels, from, to, c);
     }
-    let one = |x: &Vec<f32>| -> Result<Vec<f32>> {
-        Ok(match res_type {
-            "kaiser_best" => resampy(x, from, to, Kaiser::Best),
-            "kaiser_fast" => resampy(x, from, to, Kaiser::Fast),
-            "polyphase" => poly(x, from, to),
-            other => bail!("res_type {other:?} is not one UVR uses"),
-        })
-    };
-    std::thread::scope(|s| {
-        let jobs: Vec<_> = channels.iter().map(|c| s.spawn(move || one(c))).collect();
-        jobs.into_iter().map(|j| j.join().expect("resample thread")).collect()
-    })
+    let chs: Vec<&[f32]> = channels.iter().map(Vec::as_slice).collect();
+    match res_type {
+        "kaiser_best" => Ok(resampy_channels(&chs, from, to, Kaiser::Best)),
+        "kaiser_fast" => Ok(resampy_channels(&chs, from, to, Kaiser::Fast)),
+        "polyphase" => {
+            let filter = PolyFilter::new(from, to);
+            Ok(std::thread::scope(|s| {
+                let jobs: Vec<_> = chs.iter().map(|&c| s.spawn(|| filter.apply(c))).collect();
+                jobs.into_iter().map(|j| j.join().expect("resample thread")).collect()
+            }))
+        }
+        other => bail!("res_type {other:?} is not one UVR uses"),
+    }
 }
 
 #[cfg(test)]

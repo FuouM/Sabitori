@@ -146,6 +146,7 @@ impl Default for MdxOptions {
 pub struct MdxModel {
     session: Model,
     input: String,
+    stft: Stft,
     pub params: MdxParams,
     pub hash: String,
     /// Chunks per model run: the asked batch, or the largest smaller one whose bound fits.
@@ -216,7 +217,8 @@ impl MdxModel {
         let want = [batch as i64, 4, params.dim_f as i64, params.dim_t as i64];
         ensure!(shape == want, "{}: input shape {shape:?}, but UVR's model data implies {want:?}", path.display());
         let input = input.name().to_owned();
-        Ok(Self { session, input, params, hash, batch, estimate, inference_seconds: 0.0 })
+        let stft = Stft::new(params.n_fft, HOP, Pad::Reflect);
+        Ok(Self { session, input, stft, params, hash, batch, estimate, inference_seconds: 0.0 })
     }
 
     fn chunk(&self) -> usize {
@@ -259,8 +261,7 @@ impl MdxModel {
             inference += started.elapsed().as_secs_f64();
             progress()
         };
-        let stft = Stft::new(p.n_fft, HOP, Pad::Reflect);
-        let source = run_chunks(mix, &geometry, &stft, p.dim_f, p.dim_t, self.batch, &mut model);
+        let source = run_chunks(mix, &geometry, &self.stft, p.dim_f, p.dim_t, self.batch, &mut model);
         self.inference_seconds = inference;
         let mut source = source?;
         let compensate = opts.compensate.unwrap_or(p.compensate);
@@ -276,7 +277,7 @@ impl MdxModel {
     pub fn band_limited_mix(&self, mix: &Stereo) -> Result<Stereo> {
         let p = &self.params;
         let geometry = Geometry::new(mix.len(), p.n_fft, HOP * (256 - 1), Some(0.02), self.chunk());
-        run_chunks(mix, &geometry, &Stft::new(p.n_fft, HOP, Pad::Reflect), p.dim_f, 256, 1, &mut |_| Ok(()))
+        run_chunks(mix, &geometry, &self.stft, p.dim_f, 256, 1, &mut |_| Ok(()))
     }
 }
 
@@ -339,6 +340,50 @@ struct Batch {
     data: Vec<f32>,
 }
 
+/// Frame tile size for cache-friendly `[dim_f, dim_t]` scatter/gather.
+const SPEC_TILE: usize = 16;
+
+/// Flushes `count` buffered frames from `tile` (`[SPEC_TILE, dim_f]`) into
+/// `re_plane`/`im_plane` (`[dim_f, dim_t]`) starting at frame `t_base`,
+/// skipping bins `0..3` (which UVR zeros).
+fn scatter_mdx_tile(
+    tile: &[Complex32],
+    dim_f: usize,
+    dim_t: usize,
+    t_base: usize,
+    count: usize,
+    re_plane: &mut [f32],
+    im_plane: &mut [f32],
+) {
+    for f0 in (3..dim_f).step_by(SPEC_TILE) {
+        let f1 = (f0 + SPEC_TILE).min(dim_f);
+        for f in f0..f1 {
+            let re_row = &mut re_plane[f * dim_t + t_base..][..count];
+            let im_row = &mut im_plane[f * dim_t + t_base..][..count];
+            for dt in 0..count {
+                let b = tile[dt * dim_f + f];
+                re_row[dt] = b.re;
+                im_row[dt] = b.im;
+            }
+        }
+    }
+}
+
+/// Gathers `count` frames starting at `t_base` from `re_plane`/`im_plane`
+/// (`[dim_f, dim_t]`) into `tile` (`[SPEC_TILE, dim_f]`).
+fn gather_mdx_tile(re_plane: &[f32], im_plane: &[f32], dim_f: usize, dim_t: usize, t_base: usize, count: usize, tile: &mut [Complex32]) {
+    for f0 in (0..dim_f).step_by(SPEC_TILE) {
+        let f1 = (f0 + SPEC_TILE).min(dim_f);
+        for f in f0..f1 {
+            let re_row = &re_plane[f * dim_t + t_base..][..count];
+            let im_row = &im_plane[f * dim_t + t_base..][..count];
+            for dt in 0..count {
+                tile[dt * dim_f + f] = Complex32::new(re_row[dt], im_row[dt]);
+            }
+        }
+    }
+}
+
 /// Runs every chunk of `mix` through `model` (which rewrites a
 /// `[batch, 4, dim_f, dim_t]` spectrogram tensor in place) and overlap-adds the
 /// inverse transforms.
@@ -370,11 +415,11 @@ fn run_chunks(
         s.spawn(move || {
             let mut w = stft.work();
             let mut seg = vec![0.0f32; g.chunk];
+            let mut tile = vec![Complex32::default(); SPEC_TILE * dim_f];
             for first in (0..g.starts.len()).step_by(batch) {
                 let count = batch.min(g.starts.len() - first);
                 let stft_span = profile::span("mdx.stft");
                 let mut data = free_rx.try_recv().unwrap_or_else(|_| vec![0.0; tensor_len]);
-                data.fill(0.0);
                 for slot in 0..count {
                     let start = g.starts[first + slot];
                     let end = (start + g.chunk).min(g.padded);
@@ -382,15 +427,29 @@ fn run_chunks(
                         seg[..end - start].copy_from_slice(&ch[start..end]);
                         seg[end - start..].fill(0.0);
                         let re = (slot * 4 + 2 * c) * plane;
-                        let im = re + plane;
-                        stft.forward(&seg, &mut w, |t, bins| {
-                            // spek[:, :, :3, :] *= 0
-                            for (f, b) in bins.iter().enumerate().take(dim_f).skip(3) {
-                                data[re + f * dim_t + t] = b.re;
-                                data[im + f * dim_t + t] = b.im;
+                        let (re_plane, im_plane) = data[re..re + 2 * plane].split_at_mut(plane);
+                        // spek[:, :, :3, :] *= 0
+                        let zero_bins = 3.min(dim_f) * dim_t;
+                        re_plane[..zero_bins].fill(0.0);
+                        im_plane[..zero_bins].fill(0.0);
+                        let mut tile_n = 0;
+                        let mut t_base = 0;
+                        stft.forward(&seg, &mut w, |_, bins| {
+                            tile[tile_n * dim_f..][..dim_f].copy_from_slice(&bins[..dim_f]);
+                            tile_n += 1;
+                            if tile_n == SPEC_TILE {
+                                scatter_mdx_tile(&tile, dim_f, dim_t, t_base, tile_n, re_plane, im_plane);
+                                t_base += tile_n;
+                                tile_n = 0;
                             }
                         });
+                        if tile_n > 0 {
+                            scatter_mdx_tile(&tile, dim_f, dim_t, t_base, tile_n, re_plane, im_plane);
+                        }
                     }
+                }
+                if count < batch {
+                    data[count * 4 * plane..].fill(0.0);
                 }
                 drop(stft_span);
                 if in_tx.send(Batch { first, count, data }).is_err() {
@@ -406,6 +465,7 @@ fn run_chunks(
             let mut divider = vec![0.0f32; g.padded];
             let full_window = hanning(g.chunk);
             let mut wave = vec![0.0f32; g.chunk];
+            let mut tile = vec![Complex32::default(); SPEC_TILE * dim_f];
             for b in out_rx {
                 let _istft = profile::span("mdx.istft_ola");
                 for slot in 0..b.count {
@@ -421,11 +481,14 @@ fn run_chunks(
                     for (c, out) in result.channels_mut().into_iter().enumerate() {
                         let re = (slot * 4 + 2 * c) * plane;
                         let im = re + plane;
+                        let re_plane = &b.data[re..re + plane];
+                        let im_plane = &b.data[im..im + plane];
                         stft.inverse(dim_t, &mut w, &mut wave, |t, bins| {
-                            for (f, bin) in bins.iter_mut().enumerate().take(dim_f) {
-                                bin.re = b.data[re + f * dim_t + t];
-                                bin.im = b.data[im + f * dim_t + t];
+                            let slot_t = t % SPEC_TILE;
+                            if slot_t == 0 {
+                                gather_mdx_tile(re_plane, im_plane, dim_f, dim_t, t, SPEC_TILE.min(dim_t - t), &mut tile);
                             }
+                            bins[..dim_f].copy_from_slice(&tile[slot_t * dim_f..][..dim_f]);
                         });
                         let dst = &mut out[start..start + actual];
                         if g.windowed {
@@ -479,22 +542,13 @@ fn run_chunks(
 /// result is `hop * floor(len / hop)` samples long, as in UVR.
 pub fn invert_stem(mixture: &Stereo, stem: &Stereo) -> Stereo {
     let stft = Stft::new(2048, 1024, Pad::Zeros);
-    let bins = stft.bins();
     let frames = stft.frames(mixture.len()).min(stft.frames(stem.len()));
-    let mut w = stft.work();
     let mut out = Stereo::zeros(stft.hop * (frames - 1));
-    let mut xs = vec![Complex32::default(); frames * bins];
-    let mut ys = vec![Complex32::default(); frames * bins];
-    for (dst, (x, y)) in out.channels_mut().into_iter().zip(mixture.channels().into_iter().zip(stem.channels())) {
-        for (signal, spec) in [(x, &mut xs), (y, &mut ys)] {
-            stft.forward(signal, &mut w, |t, s| {
-                if t < frames {
-                    spec[t * bins..(t + 1) * bins].copy_from_slice(s);
-                }
-            });
-        }
-        stft.inverse(frames, &mut w, dst, |t, out_bins| {
-            let (xf, yf) = (&xs[t * bins..(t + 1) * bins], &ys[t * bins..(t + 1) * bins]);
+    let run_ch = |x: &[f32], y: &[f32], dst: &mut [f32]| {
+        let (mut wx, mut wy, mut wi) = (stft.work(), stft.work(), stft.work());
+        stft.inverse(frames, &mut wi, dst, |t, out_bins| {
+            let xf = stft.forward_frame(x, t, &mut wx);
+            let yf = stft.forward_frame(y, t, &mut wy);
             for ((b, &xb), &yb) in out_bins.iter_mut().zip(xf).zip(yf) {
                 let (xm, ym) = (xb.norm(), yb.norm());
                 // max_mag · e^{i·angle(X)}, with angle(0) = 0.
@@ -503,7 +557,12 @@ pub fn invert_stem(mixture: &Stereo, stem: &Stereo) -> Stereo {
                 *b = rot * xm.max(ym) - yb;
             }
         });
-    }
+    };
+    let (dl, dr) = (&mut out.l, &mut out.r);
+    thread::scope(|s| {
+        s.spawn(|| run_ch(&mixture.l, &stem.l, dl));
+        run_ch(&mixture.r, &stem.r, dr);
+    });
     out
 }
 

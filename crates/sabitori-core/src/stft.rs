@@ -59,6 +59,8 @@ pub struct Stft {
     /// Bins per frame: `n_fft / 2 + 1`, or `n_fft / 2` without Nyquist.
     bins: usize,
     window: Vec<f32>,
+    inv_window: Vec<f32>,
+    window_sq: Vec<f32>,
     fwd: Arc<dyn RealToComplex<f32>>,
     inv: Arc<dyn ComplexToReal<f32>>,
 }
@@ -70,6 +72,7 @@ pub struct StftWork {
     scratch: Vec<Complex32>,
     ola: Vec<f32>,
     env: Vec<f32>,
+    env_frames: usize,
 }
 
 impl Stft {
@@ -100,7 +103,22 @@ impl Stft {
             Edges::Explicit { left } => (Pad::Zeros, left, 0),
         };
         let bins = n_fft / 2 + usize::from(nyquist);
-        Self { n_fft, hop, pad, left, right, bins, window, fwd: planner.plan_fft_forward(n_fft), inv: planner.plan_fft_inverse(n_fft) }
+        let scale = 1.0 / n_fft as f32;
+        let inv_window = window.iter().map(|&w| w * scale).collect();
+        let window_sq = window.iter().map(|&w| w * w).collect();
+        Self {
+            n_fft,
+            hop,
+            pad,
+            left,
+            right,
+            bins,
+            window,
+            inv_window,
+            window_sq,
+            fwd: planner.plan_fft_forward(n_fft),
+            inv: planner.plan_fft_inverse(n_fft),
+        }
     }
 
     pub fn bins(&self) -> usize {
@@ -134,16 +152,22 @@ impl Stft {
             scratch: vec![Complex32::default(); scratch],
             ola: Vec::new(),
             env: Vec::new(),
+            env_frames: 0,
         }
     }
 
-    /// Calls `emit(frame_index, bins)` for every frame of `x` ([`bins`](Self::bins) bins).
-    pub fn forward(&self, x: &[f32], w: &mut StftWork, mut emit: impl FnMut(usize, &[Complex32])) {
+    /// Computes frame `t` of `x` into `w.spec` and returns its [`bins`](Self::bins) bins.
+    pub fn forward_frame<'w>(&self, x: &[f32], t: usize, w: &'w mut StftWork) -> &'w [Complex32] {
         let left = self.left as isize;
         let len = x.len() as isize;
         assert!(self.pad == Pad::Zeros || len > left, "reflect padding needs more than n_fft/2 samples");
-        for t in 0..self.frames(x.len()) {
-            let start = (t * self.hop) as isize - left;
+        let start = (t * self.hop) as isize - left;
+        if start >= 0 && (start as usize) + self.n_fft <= x.len() {
+            let src = &x[start as usize..start as usize + self.n_fft];
+            for ((dst, &v), &win) in w.frame.iter_mut().zip(src).zip(&self.window) {
+                *dst = v * win;
+            }
+        } else {
             for (k, (dst, win)) in w.frame.iter_mut().zip(&self.window).enumerate() {
                 let mut i = start + k as isize;
                 let v = if (0..len).contains(&i) {
@@ -163,8 +187,15 @@ impl Stft {
                 };
                 *dst = v * win;
             }
-            self.fwd.process_with_scratch(&mut w.frame, &mut w.spec, &mut w.scratch).expect("buffer sizes come from the plan");
-            emit(t, &w.spec[..self.bins]);
+        }
+        self.fwd.process_with_scratch(&mut w.frame, &mut w.spec, &mut w.scratch).expect("buffer sizes come from the plan");
+        &w.spec[..self.bins]
+    }
+
+    /// Calls `emit(frame_index, bins)` for every frame of `x` ([`bins`](Self::bins) bins).
+    pub fn forward(&self, x: &[f32], w: &mut StftWork, mut emit: impl FnMut(usize, &[Complex32])) {
+        for t in 0..self.frames(x.len()) {
+            emit(t, self.forward_frame(x, t, w));
         }
     }
 
@@ -181,9 +212,17 @@ impl Stft {
         assert!(out.len() <= self.inverse_len_max(frames), "inverse output past the last frame");
         w.ola.clear();
         w.ola.resize(span, 0.0);
-        w.env.clear();
-        w.env.resize(span, 0.0);
-        let scale = 1.0 / n as f32;
+        if w.env_frames != frames {
+            w.env.clear();
+            w.env.resize(span, 0.0);
+            for t in 0..frames {
+                let off = t * self.hop;
+                for (e, &w2) in w.env[off..off + n].iter_mut().zip(&self.window_sq) {
+                    *e += w2;
+                }
+            }
+            w.env_frames = frames;
+        }
         for t in 0..frames {
             w.spec.fill(Complex32::default());
             fill(t, &mut w.spec[..self.bins]);
@@ -192,15 +231,14 @@ impl Stft {
             w.spec[n / 2].im = 0.0;
             self.inv.process_with_scratch(&mut w.spec, &mut w.frame, &mut w.scratch).expect("buffer sizes come from the plan");
             let off = t * self.hop;
-            for (k, (v, win)) in w.frame.iter().zip(&self.window).enumerate() {
-                w.ola[off + k] += v * scale * win;
-                w.env[off + k] += win * win;
+            for ((o, &v), &win) in w.ola[off..off + n].iter_mut().zip(&w.frame).zip(&self.inv_window) {
+                *o += v * win;
             }
         }
         let left = self.left;
-        for (i, o) in out.iter_mut().enumerate() {
-            let e = w.env[left + i];
-            *o = if e > 1e-11 { w.ola[left + i] / e } else { 0.0 };
+        let out_len = out.len();
+        for ((o, &ola), &e) in out.iter_mut().zip(&w.ola[left..left + out_len]).zip(&w.env[left..left + out_len]) {
+            *o = if e > 1e-11 { ola / e } else { 0.0 };
         }
     }
 }
@@ -350,5 +388,21 @@ mod tests {
     fn window_norm_is_torchaudios() {
         // periodic Hann: sum w^2 = 3n/8 (768 for n_fft 2048)
         assert!((Stft::new(2048, 512, Pad::Zeros).window_norm() - 768f32.sqrt()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn inverse_reuses_cached_env_and_updates_on_frame_change() {
+        let stft = Stft::new(16, 4, Pad::Reflect);
+        let mut w = stft.work();
+        for frames in [8usize, 8, 12, 8] {
+            let len = 4 * (frames - 1);
+            let x: Vec<f32> = (0..len).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+            let mut specs = Vec::new();
+            stft.forward(&x, &mut w, |_, s| specs.push(s.to_vec()));
+            let mut y = vec![0.0; len];
+            stft.inverse(specs.len(), &mut w, &mut y, |t, s| s.copy_from_slice(&specs[t]));
+            let err = x.iter().zip(&y).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 1e-5, "frames={frames}: max error {err}");
+        }
     }
 }

@@ -202,14 +202,22 @@ pub fn normalize(x: &mut Stereo, enabled: bool) {
 /// times the f32-rounded Python floats), the shorter zero-padded to the longer.
 pub fn average_dual_sources(stem: &Stereo, secondary: &Stereo, value: f64) -> Stereo {
     let len = stem.len().max(secondary.len());
-    let (a, b) = (to_shape(stem, len), to_shape(secondary, len));
     let (va, vb) = (value as f32, (1.0 - value) as f32);
     let mut out = Stereo::zeros(len);
-    for (dst, (x, y)) in out.channels_mut().into_iter().zip(a.channels().into_iter().zip(b.channels())) {
-        for ((d, &x), &y) in dst.iter_mut().zip(x).zip(y) {
-            *d = x * va + y * vb;
+    let blend = |dst: &mut [f32], x: &[f32], y: &[f32]| {
+        let common = x.len().min(y.len());
+        for ((d, &a), &b) in dst[..common].iter_mut().zip(&x[..common]).zip(&y[..common]) {
+            *d = a * va + b * vb;
         }
-    }
+        for (d, &a) in dst[common..x.len()].iter_mut().zip(&x[common..]) {
+            *d = a * va;
+        }
+        for (d, &b) in dst[common..y.len()].iter_mut().zip(&y[common..]) {
+            *d = b * vb;
+        }
+    };
+    blend(&mut out.l, &stem.l, &secondary.l);
+    blend(&mut out.r, &stem.r, &secondary.r);
     out
 }
 
@@ -252,10 +260,17 @@ impl Analysis {
     /// Frame `t` of `x` (centred: it starts at `t * hop - n_fft / 2`, zeros outside `x`).
     fn frame(&mut self, x: &[f32], t: usize, out: &mut [Complex32]) {
         let start = (t * HOP) as isize - (N_FFT / 2) as isize;
-        for (k, (dst, &win)) in self.frame.iter_mut().zip(&self.window).enumerate() {
-            let i = start + k as isize;
-            let v = if (0..x.len() as isize).contains(&i) { x[i as usize] } else { 0.0 };
-            *dst = win * v as f64;
+        if start >= 0 && (start as usize) + N_FFT <= x.len() {
+            let src = &x[start as usize..start as usize + N_FFT];
+            for ((dst, &v), &win) in self.frame.iter_mut().zip(src).zip(&self.window) {
+                *dst = win * v as f64;
+            }
+        } else {
+            for (k, (dst, &win)) in self.frame.iter_mut().zip(&self.window).enumerate() {
+                let i = start + k as isize;
+                let v = if (0..x.len() as isize).contains(&i) { x[i as usize] } else { 0.0 };
+                *dst = win * v as f64;
+            }
         }
         self.fft.process_with_scratch(&mut self.frame, &mut self.spec, &mut self.scratch).expect("buffer sizes come from the plan");
         for (o, s) in out.iter_mut().zip(&self.spec) {
