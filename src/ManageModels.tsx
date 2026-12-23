@@ -363,12 +363,12 @@ export function ManageModels(props: ManageModelsProps) {
     <ListItem
       leading={check(r.export.dir)}
       title={
-        <div class="st-clip" title={r.model.name}>
+        <div class="sw-truncate" title={r.model.name}>
           {r.chain ? `${r.model.name} · window ${r.export.variant} (deverb/denoise chain)` : r.model.name}
         </div>
       }
       body={
-        <div class="ds-muted st-clip">
+        <div class="ds-muted sw-truncate">
           {[
             r.model.family === "apollo" ? "restores audio" : stemSummary(r.model.stems),
             r.model.modelType ?? FAMILY_LABELS[r.model.family],
@@ -507,11 +507,11 @@ export function ManageModels(props: ManageModelsProps) {
                     <ListItem
                       leading={check(r.dir)}
                       title={
-                        <div class="st-clip" title={r.name}>
+                        <div class="sw-truncate" title={r.name}>
                           {r.name}
                         </div>
                       }
-                      body={<div class="ds-muted st-clip">{[outputGroup(r.family, r.stems), FAMILY_LABELS[r.family], r.modelType, r.dir].join(" · ")}</div>}
+                      body={<div class="ds-muted sw-truncate">{[outputGroup(r.family, r.stems), FAMILY_LABELS[r.family], r.modelType, r.dir].join(" · ")}</div>}
                       actions={<span class="ds-muted">{formatBytes(r.bytes)}</span>}
                       selected={picked().has(r.dir)}
                       onClick={!running() ? () => toggle(r.dir) : undefined}

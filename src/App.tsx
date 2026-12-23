@@ -1,8 +1,8 @@
 import { affects, createEffect, createMemo, createSignal, createStore, flush, isPending, onFlush, onSettled, reconcile, refresh, Show } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Banner, Button, GroupBox, Icon, IconText, Loading as Spinner, ProgressBar, SegmentedSwitch, Select, Switch, type SelectOption } from "soulwindow/solid";
-import { LcdDigits, MenuBar } from "soulwindow/solid/pro";
+import { Banner, Button, GroupBox, Icon, IconText, Inspector, Loading as Spinner, PathField, ProgressBar, SegmentedSwitch, Select, Switch, type SelectOption } from "soulwindow/solid";
+import { LcdDigits, MenuBar, Splitter } from "soulwindow/solid/pro";
 import {
   api,
   AUDIO_EXTENSIONS,
@@ -47,7 +47,6 @@ import { VramMeter } from "./VramMeter";
 import { createPlayer, formatTime, Lanes } from "./Player";
 import { Row } from "./Row";
 import { ModelPicker, type GroupedOption, type OptionGroup, type PickerSection } from "./ModelPicker";
-import { Splitter } from "./Splitter";
 
 const FORMATS: { id: string; label: string; format: OutputFormat }[] = [
   { id: "wav16", label: "WAV · 16-bit", format: { kind: "wav", bits: 16 } },
@@ -844,7 +843,7 @@ export function App(props: { saved: LoadedSettings }) {
         />
 
         <main class="daw-center">
-          <div class="st-inspector">
+          <Inspector>
             <GroupBox title={<IconText icon={<Icon name="sliders" />}>Separation</IconText>}>
               <RecipePanel settings={settings} update={update} busy={busy()} ready={readyModels()} />
               <Show when={!ensembleMode() && isMultiStem(selected()) && selected()}>
@@ -954,12 +953,7 @@ export function App(props: { saved: LoadedSettings }) {
                 />
               </Row>
               <Show when={settings.outMode === "custom"}>
-                <div class="st-path-row">
-                  <span class="st-path" title={settings.outDir}>
-                    {settings.outDir}
-                  </span>
-                  <Button size="xs" text="Browse…" disabled={busy()} onClick={() => void browseOutDir()} />
-                </div>
+                <PathField path={settings.outDir} disabled={busy()} onBrowse={() => void browseOutDir()} />
               </Show>
               <Row label="Format">
                 <Select
@@ -1076,7 +1070,7 @@ export function App(props: { saved: LoadedSettings }) {
                 </Row>
               </Show>
             </GroupBox>
-          </div>
+          </Inspector>
         </main>
       </div>
 
