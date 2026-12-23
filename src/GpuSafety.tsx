@@ -123,7 +123,7 @@ export function GpuSafety(props: GpuSafetyProps) {
               </Show>
               <Show when={i().ledger.faults.length > 0}>
                 <div class="st-gpu-faults">
-                  <For each={i().ledger.faults}>{(f) => <div class="st-clip" title={f.message}>{faultText(f)}</div>}</For>
+                  <For each={i().ledger.faults}>{(f) => <div class="sw-truncate" title={f.message}>{faultText(f)}</div>}</For>
                 </div>
               </Show>
               <Show when={i().ledger.pending.length > 0}>

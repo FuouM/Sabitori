@@ -21,7 +21,7 @@
     "bootstrap-icons": "^1.11",
     "lucide": "1.91.0",
     "solid-js": "^2.0.5",
-    "soulwindow": "github:FuouM/soulwindow#v1.0.0"
+    "soulwindow": "github:FuouM/soulwindow#9842f32af95363f4180dd29e040023d92b4e38c6"
   },
   "devDependencies": {
     "@solidjs/vite-plugin": "^3.0.1",

@@ -11,10 +11,6 @@
     background: currentColor;
     mask: url("../assets/logo/sabitori-mono.svg") center / contain no-repeat;
   }
-  /* TODO(soulwindow): menu rows are one line high; a long label wrapped over the next row. */
-  .daw-menu-label {
-    white-space: nowrap;
-  }
 
   /* Transport (App.tsx) */
   .st-model {
@@ -150,38 +146,9 @@
     padding: 6px 8px;
     font-size: var(--font-sm);
   }
-  .st-clip {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  /* Long names (files, models, errors) wrap anywhere instead of running past the row; at most two lines. */
-  .st-track-name,
-  .st-wrap {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    overflow: hidden;
-    overflow-wrap: anywhere;
-    white-space: normal;
-  }
   .st-track .ds-fill,
   .st-import-list .ds-fill {
     min-width: 0;
-  }
-  .st-item-progress {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .st-item-progress > :first-child {
-    flex: 0 0 90px;
-  }
-  .st-item-progress > span {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .st-error {
     color: var(--sys-danger);
@@ -195,53 +162,7 @@
     width: 160px;
   }
 
-  /* Inspector: group boxes in columns, rows of label + control on one line. */
-  .st-inspector {
-    flex: 1 1 0;
-    min-height: 0;
-    overflow: auto;
-    padding: 8px;
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-    align-content: start;
-    align-items: start;
-    gap: 8px;
-  }
-  .st-inspector .group-box {
-    margin: 0;
-  }
-  .st-inspector .ds-settings-row {
-    flex-wrap: nowrap;
-    gap: 8px;
-    padding: 2px 0;
-  }
-  .st-inspector .ds-settings-row-label {
-    flex: 0 0 auto;
-    min-width: 0;
-    white-space: nowrap;
-  }
-  .st-inspector .ds-settings-row-control {
-    flex: 1 1 auto;
-    justify-content: flex-end;
-  }
-  .st-inspector .ds-settings-row-control > .ds-select,
-  .st-inspector .ds-settings-row-control > .ds-segmented-switch {
-    flex: 1 1 0;
-    min-width: 0;
-    max-width: 220px;
-  }
-  .st-inspector .ds-segmented-btn {
-    flex: 1 1 0;
-    min-width: 0;
-    padding: 0 4px;
-  }
-  .st-path-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 2px 0;
-  }
-  .st-path,
+  /* Inspector rows (App.tsx) */
   .st-summary,
   .st-writes {
     flex: 1 1 auto;

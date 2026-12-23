@@ -3,7 +3,7 @@
  * row's progress comes from `job` events. Rows can be reordered, cancelled, removed and retried while a job runs.
  */
 import { createStore, For, onSettled, reconcile, Show } from "solid-js";
-import { Button, Icon, ListItem, ProgressBar } from "soulwindow/solid";
+import { Button, Icon, ListItem, ProgressLine } from "soulwindow/solid";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, errorText, fileName, formatBytes, type EngineEvent, type JobEvent, type QueueItem, type QueueSnapshot } from "./api";
 
@@ -170,7 +170,7 @@ export function QueueList(props: {
           class="st-track"
           leading={<Icon name={it.state.kind === "queued" && q.snap.paused ? "pause-circle" : STATE_ICONS[it.state.kind]} />}
           title={
-            <div class="st-track-name" title={it.path}>
+            <div class="sw-clamp-2" title={it.path}>
               {fileName(it.path)}
             </div>
           }
@@ -243,15 +243,12 @@ function ItemBody(props: { item: QueueItem; progress: Progress | undefined; paus
             const stage = p ? `${p.stage}${props.paused ? " · paused" : ""}` : "Starting";
             return (
               <>
-                <div class="st-item-progress">
-                  <ProgressBar thin value={p && p.total > 0 ? p.done / p.total : undefined} aria-label={stage} />
-                  <span class="ds-muted sw-tabular">
-                    {stage}
-                    {p && p.total > 0 ? (p.bytes ? ` ${formatBytes(p.done)} / ${formatBytes(p.total)}` : ` ${p.done}/${p.total}`) : ""}
-                  </span>
-                </div>
+                <ProgressLine thin class="ds-muted" value={p && p.total > 0 ? p.done / p.total : undefined} aria-label={stage}>
+                  {stage}
+                  {p && p.total > 0 ? (p.bytes ? ` ${formatBytes(p.done)} / ${formatBytes(p.total)}` : ` ${p.done}/${p.total}`) : ""}
+                </ProgressLine>
                 <Show when={p?.step}>
-                  <div class="ds-muted st-wrap" title={p!.step}>
+                  <div class="ds-muted sw-clamp-2" title={p!.step}>
                     {p!.step}
                   </div>
                 </Show>
@@ -261,7 +258,7 @@ function ItemBody(props: { item: QueueItem; progress: Progress | undefined; paus
           case "done":
             return (
               <div
-                class="ds-muted sw-tabular st-clip"
+                class="ds-muted sw-tabular sw-truncate"
                 title={[
                   `${(s.result.audioSeconds / s.result.seconds).toFixed(0)}× realtime · decode ${s.result.timings.decode.toFixed(1)} s · separate ${s.result.timings.separate.toFixed(1)} s · write ${s.result.timings.write.toFixed(1)} s`,
                   ...s.result.stems.map((st) => `${st.stem}: ${st.path}`),
@@ -272,7 +269,7 @@ function ItemBody(props: { item: QueueItem; progress: Progress | undefined; paus
             );
           case "failed":
             return (
-              <div class="st-error st-wrap" title={s.message}>
+              <div class="st-error sw-clamp-2" title={s.message}>
                 {s.gpu === "fault" ? "GPU locked · " : s.gpu === "unproven" ? "Not proven on this backend · " : ""}
                 {s.message}
               </div>
