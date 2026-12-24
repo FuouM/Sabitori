@@ -2,8 +2,9 @@
 //! they came from. Every export is a folder holding `manifest.json` and its
 //! graphs, named after the UVR model file ([`export_dir_name`]): `<name>-t<dimT>/`
 //! (MDX-C), `<name>-w<window>/` (VR), `<name>-c<chunk seconds>/` (Apollo, an
-//! MDX-C manifest) or `<name>-mdx/` (MDX-Net: UVR's `.onnx` as is,
-//! [`package_mdx`]). Only the manifest identifies an export; the folder name is
+//! MDX-C manifest), `<name>-mdx/` (MDX-Net: UVR's `.onnx` as is,
+//! [`package_mdx`]) or `<name>-fp16/` and `<name>-fp32/` (SAM-Audio, from
+//! `tools/convert_sam_audio.py`; not a UVR model). Only the manifest identifies an export; the folder name is
 //! for people. The manifests carry UVR's
 //! model data (`uvrData`), so running needs no UVR install; the UVR folder
 //! is read only to convert or package its models ([`scan_uvr`]).
@@ -22,7 +23,7 @@ use crate::{
     audio::MODEL_RATE,
     mdx::{self, Package},
     mdxc::{self, MANIFEST, Manifest},
-    uvr, vr,
+    sam_audio, uvr, vr,
 };
 
 /// Environment variable naming the UVR install folder (the one holding `models/`).
@@ -46,6 +47,8 @@ pub enum Family {
     Vr,
     /// `Apollo_Models/*.ckpt|*.bin`
     Apollo,
+    /// Meta's SAM-Audio (`facebook/sam-audio-*` on Hugging Face), text-prompted; not in UVR.
+    SamAudio,
 }
 
 impl Family {
@@ -55,6 +58,7 @@ impl Family {
             Family::MdxC => "Roformer / SCNet / MDX-C",
             Family::Vr => "VR Arch",
             Family::Apollo => "Apollo",
+            Family::SamAudio => "SAM-Audio",
         }
     }
 }
@@ -68,7 +72,7 @@ pub struct Converted {
     /// when it first runs them).
     pub bytes: u64,
     /// MDX-C: the segment's frame count; VR: the window size; Apollo: the chunk size in seconds;
-    /// MDX-Net: 0.
+    /// SAM-Audio: the precision in bits (16, 32); MDX-Net: 0.
     pub dim_t: usize,
     pub model_type: String,
     /// Output stems in graph order (more than two: every stem is written as is).
@@ -94,14 +98,15 @@ pub struct CatalogModel {
     pub hash: String,
     /// The export the engine loads (MDX-Net: its package; MDX-C: the first of `converted`;
     /// VR: the 512 window, UVR's default, never the deverb/denoise chain's 256 window;
-    /// Apollo: the 5 s chunk, UVR's default). `None`: no runnable export (a VR model with only
+    /// Apollo: the 5 s chunk, UVR's default; SAM-Audio: fp16, else fp32). `None`: no runnable export (a VR model with only
     /// the chain's window).
     pub run_path: Option<PathBuf>,
     /// Exports, smallest segment, window or chunk first.
     pub converted: Vec<Converted>,
     /// UVR's `ModelData.primary_stem`, which UVR's ensemble model list filters on: MDX-Net from
     /// UVR's model data; MDX-C the target instrument, the first of two instruments, else
-    /// "All Stems"; VR the parameters' primary stem. `None`: no runnable export, or Apollo.
+    /// "All Stems"; VR the parameters' primary stem. `None`: no runnable export, Apollo or
+    /// SAM-Audio (neither joins an ensemble).
     pub primary_stem: Option<String>,
     /// UVR's `mdx_model_stems`: an MDX-C model's target instrument, else its instruments; empty for
     /// the other families.
@@ -191,6 +196,19 @@ fn read_export(dir: PathBuf) -> Result<(Family, String, String, Converted)> {
         let c = Converted { dir, bytes, dim_t: m.window, model_type: kind.into(), stems, primary_stem, mdx_stems: Vec::new() };
         return Ok((Family::Vr, m.source.file, m.source.hash, c));
     }
+    if let Ok(m) = sam_audio::Manifest::read(&dir) {
+        let stems = m.stems();
+        let c = Converted {
+            dir,
+            bytes,
+            dim_t: m.bits(),
+            model_type: Family::SamAudio.label().into(),
+            primary_stem: "All Stems".to_owned(),
+            mdx_stems: stems.clone(),
+            stems,
+        };
+        return Ok((Family::SamAudio, m.source.file, m.source.hash, c));
+    }
     let m = Manifest::read(&dir)?;
     let apollo = m.model_type == apollo::MODEL_TYPE;
     let dim_t = if apollo { m.chunk / MODEL_RATE as usize } else { m.dim_t };
@@ -233,9 +251,11 @@ pub fn scan(models_dir: &Path) -> Result<Vec<CatalogModel>> {
                 }
                 // UVR's default chunk size is 5 s
                 Family::Apollo => converted.iter().find(|c| c.dim_t == apollo::DEFAULT_CHUNK_SECONDS).or(converted.first()),
+                // fp16 first (half the memory; the GPU backends run it), else fp32
+                Family::SamAudio => converted.first(),
             };
             let (primary_stem, mdx_stems) = match (family, run) {
-                (Family::Apollo, _) | (_, None) => (None, Vec::new()),
+                (Family::Apollo | Family::SamAudio, _) | (_, None) => (None, Vec::new()),
                 (_, Some(c)) => (Some(c.primary_stem.clone()), c.mdx_stems.clone()),
             };
             let outputs = match (family, run) {
@@ -276,6 +296,10 @@ pub fn export_files(dir: &Path) -> Result<Vec<(String, Vec<Backend>)>> {
     };
     if let Ok(p) = Package::read(dir) {
         Backend::ALL.into_iter().for_each(|b| add(&p.onnx, b));
+    } else if let Ok(m) = sam_audio::Manifest::read(dir) {
+        for b in m.backends.iter().copied() {
+            m.files().iter().for_each(|f| add(f, b));
+        }
     } else if let Ok(m) = vr::Manifest::read(dir) {
         Backend::ALL.into_iter().for_each(|b| add(m.for_backend(b).0, b));
     } else {
@@ -298,6 +322,9 @@ pub fn run_files(dir: &Path, backend: Backend, budget: u64) -> Result<Vec<String
     }
     if let Ok(m) = vr::Manifest::read(dir) {
         return Ok(vec![m.for_backend(backend).0.to_owned()]);
+    }
+    if let Ok(m) = sam_audio::Manifest::read(dir) {
+        return Ok(m.files());
     }
     let m = Manifest::read(dir)?;
     let plan = mdxc::Plan::fit(&m, backend, budget).with_context(|| DoesNotFit(dir.to_owned()))?;
