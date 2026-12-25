@@ -8,7 +8,7 @@ import shutil
 # 0.1.1) do not know and would silently ignore: the `msst` block, a stage's `directmlUnfused` (ignored, the GPU
 # hangs), a stage's `webgpuPoolFactor` or the top-level `stagesPoolFactor` (ignored, the bound falls short of the
 # peak), the STFT's
-# `center`/`padLeft`/`dropNyquist`/`layout`/window `hannInterior`, or the Demucs hybrids'
+# `center`/`padLeft`/`dropNyquist`/`layout`/window `hannInterior`, or the Demucs hybrids' and DeFormer's
 # `chunking`/`waveInput`/`waveOutput` (ignored, wrong audio). Exports that
 # need none of it stay format 3, byte-identical.
 MDXC_FORMATS = (3, 4)

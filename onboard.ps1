@@ -11,6 +11,8 @@
 # Needs SABITORI_UVR_DIR (or -UvrDir) and the debug CLI (target\debug\sabitori-cli.exe, or -Cli). Exit 0 = all PASS.
 # -Msst: MODEL is an MSST checkpoint of tools/hf/models.json (an entry with an `msst` block) instead of a UVR one:
 # convert.py --msst, golden tools/golden/msst_reference.py (MSST's own demix); no UVR install needed.
+# -Deformer: MODEL is a DeFormer checkpoint of tools/hf/models.json (an entry with a `deformer` block, gated on Hugging
+# Face): convert.py --deformer, golden tools/golden/deformer_reference.py (Meta's Separator); no UVR install needed.
 param(
     [Parameter(Mandatory)][string]$Model,
     [string]$Backends = 'directml,webgpu',
@@ -18,7 +20,8 @@ param(
     [switch]$Force,
     [string]$UvrDir = $env:SABITORI_UVR_DIR,
     [string]$Cli = 'target\debug\sabitori-cli.exe',
-    [switch]$Msst
+    [switch]$Msst,
+    [switch]$Deformer
 )
 $ErrorActionPreference = 'Stop'
 [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
@@ -40,7 +43,9 @@ $SeparateTimeout = 900  # seconds per separate run
 $ProbeTimeout = 300     # seconds per probe
 $IdenticalDb = 999     # SDR recorded for a channel identical to the golden
 
-if (-not $Msst) {
+if ($Msst -and $Deformer) { throw '-Msst and -Deformer exclude each other' }
+$Hub = $Msst -or $Deformer  # a models.json checkpoint, not one of the UVR install
+if (-not $Hub) {
     if (-not $UvrDir) { throw 'set SABITORI_UVR_DIR (the UVR install) or pass -UvrDir' }
     $env:SABITORI_UVR_DIR = $UvrDir
 }
@@ -145,15 +150,16 @@ $folders = @(
     @{ Dir = 'Apollo_Models'; Ext = '.bin'; Converter = 'convert_apollo.py'; Reference = 'apollo_reference.py' }
 )
 $hit = $null
-$msstArg = @()
-if ($Msst) {
-    # convert.py --msst --list downloads the checkpoint into .references\msst-weights (tail hash checked)
-    $hit = @{ Converter = 'convert.py'; Reference = 'msst_reference.py' }
-    $msstArg = @('--msst')
-    $code = Invoke-Native $Py @((Join-Path $Root 'tools\convert.py'), '--msst', '--list', '--model', $Model) (Join-Path $StateDir 'list.txt') (Join-Path $StateDir 'list.err') 1800
-    if ($code -ne 0) { throw "convert.py --msst --list failed for $Model (exit $code): $(Get-Content (Join-Path $StateDir 'list.err') -Raw)" }
-    $ModelFile = Get-ChildItem -LiteralPath (Join-Path $Root '.references\msst-weights') -File | Where-Object { $_.BaseName -eq $Name -or $_.Name -eq $Model } | Select-Object -First 1 -ExpandProperty FullName
-    if (-not $ModelFile) { throw "$Model was not downloaded into .references\msst-weights" }
+$hubArg = @()
+if ($Hub) {
+    # convert.py --msst|--deformer --list downloads the checkpoint into .references (checksum checked)
+    $source = if ($Msst) { 'msst' } else { 'deformer' }
+    $hit = @{ Converter = 'convert.py'; Reference = "${source}_reference.py" }
+    $hubArg = @("--$source")
+    $code = Invoke-Native $Py @((Join-Path $Root 'tools\convert.py'), "--$source", '--list', '--model', $Model) (Join-Path $StateDir 'list.txt') (Join-Path $StateDir 'list.err') 1800
+    if ($code -ne 0) { throw "convert.py --$source --list failed for $Model (exit $code): $(Get-Content (Join-Path $StateDir 'list.err') -Raw)" }
+    $ModelFile = Get-ChildItem -LiteralPath (Join-Path $Root ".references\$source-weights") -File | Where-Object { $_.Extension -ne '.checked' } | Where-Object { $_.BaseName -eq $Name -or $_.Name -eq $Model } | Select-Object -First 1 -ExpandProperty FullName
+    if (-not $ModelFile) { throw "$Model was not downloaded into .references\$source-weights" }
 } else {
     foreach ($f in $folders) {
         $p = Join-Path $UvrDir "models\$($f.Dir)\$Name$($f.Ext)"
@@ -167,7 +173,7 @@ if ($state.detect -and $state.detect.key -eq $detectKey) {
     $detect = $state.detect; $cached = $true
 } else {
     $listOut = Join-Path $StateDir 'list.txt'
-    $code = Invoke-Native $Py (@((Join-Path $Root "tools\$($hit.Converter)")) + $msstArg + @('--list', '--model', (Split-Path $ModelFile -Leaf))) $listOut (Join-Path $StateDir 'list.err') 300
+    $code = Invoke-Native $Py (@((Join-Path $Root "tools\$($hit.Converter)")) + $hubArg + @('--list', '--model', (Split-Path $ModelFile -Leaf))) $listOut (Join-Path $StateDir 'list.err') 300
     $line = Get-Content $listOut | Where-Object { $_ -match '^(.+?)\s+\[([0-9a-f]{32})\]\s+(.*)$' } | Select-Object -First 1
     if ($code -ne 0 -or -not $line) { throw "$($hit.Converter) --list failed for $Name (exit $code): $(Get-Content (Join-Path $StateDir 'list.err') -Raw)" }
     $null = $line -match '^(.+?)\s+\[([0-9a-f]{32})\]\s+(.*)$'
@@ -200,8 +206,8 @@ if (-not $export) {
     Remove-Item -Force -ErrorAction SilentlyContinue $res
     $forceArg = if ($Force) { ' --force' } else { '' }
     Write-Host "converting $($detect.file) ($Family)"
-    $msstFlag = if ($Msst) { ' --msst' } else { '' }
-    $code = Invoke-HeavyJob "onboard_${Safe}_convert" "& '$(Quote $Py)' '$(Quote (Join-Path $Root "tools\$($detect.converter)"))'$msstFlag --model '$(Quote $detect.file)' --verify-audio '$(Quote $Clip)'$forceArg | Out-File -Encoding utf8 '$(Quote $res)'"
+    $hubFlag = if ($Hub) { " $hubArg" } else { '' }
+    $code = Invoke-HeavyJob "onboard_${Safe}_convert" "& '$(Quote $Py)' '$(Quote (Join-Path $Root "tools\$($detect.converter)"))'$hubFlag --model '$(Quote $detect.file)' --verify-audio '$(Quote $Clip)'$forceArg | Out-File -Encoding utf8 '$(Quote $res)'"
     $r = @(Read-Json $res)
     if ($code -ne 0 -or -not $r -or $r[0].error) { throw "conversion failed (exit $code): $(if ($r) { $r[0].error }) (log .logs\onboard_${Safe}_convert.log)" }
     $export = if ($r[0].out) { $r[0].out } else { $r[0].skipped }
@@ -226,6 +232,7 @@ if ($Msst) {
     $refDevice = if ($Family -in 'scnet', 'scnet_tran', 'scnet_masked', 'sc_former', 'scnet_roformer', 'mdx23c', 'sub_roformer') { 'cpu' } else { 'cuda' }
     $refArgs = @('--overlap', '2', '--device', $refDevice)
 }
+if ($Deformer) { $refArgs = @('--overlap', '2', '--device', 'cuda') }
 $refScript = Join-Path $Root "tools\golden\$($detect.reference)"
 $clipSha = Get-FileSha $Clip
 $clipBase = [IO.Path]::GetFileNameWithoutExtension($Clip)
@@ -237,7 +244,7 @@ if (-not $cached) {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $golden
     Write-Host "golden: $($detect.reference) $($refArgs -join ' ')"
     $extra = ($refArgs | ForEach-Object { " $_" }) -join ''
-    $refModel = if ($Msst) { $detect.file } else { $ModelFile }
+    $refModel = if ($Hub) { $detect.file } else { $ModelFile }
     $code = Invoke-HeavyJob "onboard_${Safe}_golden" "& '$(Quote $Py)' '$(Quote $refScript)' --model '$(Quote $refModel)' --input '$(Quote $Clip)' --out '$(Quote $golden)'$extra"
     if ($code -ne 0 -or -not (Test-Path (Join-Path $golden "${clipBase}_timing.json"))) { throw "golden failed (exit $code; log .logs\onboard_${Safe}_golden.log)" }
 }
