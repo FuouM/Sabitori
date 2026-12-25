@@ -197,7 +197,9 @@ def pad_conv_channels(path):
     """R11 (WebGPU graphs): every k x k Conv (k > 1, one group) whose input channel count is a multiple of 3 but
     not of 4 reads its input zero-padded to the next multiple of 4, with weights zero-padded to match: the same
     sums. The WebGPU plugin EP 0.5.0 computes those convolutions wrong (3x3, Cin 6, 9, 15, 18, ..., 63 at any
-    Cout and size: 0-8 dB; 12, 24, 36, ... and the others exact). Rewrites `path` in place; returns the count."""
+    Cout and size: 0-8 dB; 12, 24, 36, ... and the others exact). 0.6.0 computes them right (yojin
+    `tests/webgpu_conv.rs`), but published exports also run in Sabitori releases that ship 0.5.0, so the padding
+    stays until those are out of use. Rewrites `path` in place; returns the count."""
     import onnx
     from onnx import helper, numpy_helper
 
