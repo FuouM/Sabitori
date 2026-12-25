@@ -12,6 +12,7 @@ import resampy022  # tools/golden (on sys.path via the package)
 from .stages import live_after
 
 MIN_SDR_DB = 100.0  # every graph must reach this SDR against the torch forward
+SLICE_LIVE_MAX = 1 << 30  # live memory of one verification slice of a row-sliced stage
 SAMPLE_RATE = 44100  # verification audio rate (UVR runs every converted family at 44.1 kHz)
 VERIFY_OFFSET_S = 30  # verify chunk start in --verify-audio (earlier if the file is shorter)
 
@@ -78,10 +79,15 @@ def sdr_db(ref, est):
     return float(10 * np.log10(np.sum(ref**2) / max(err, 1e-30)))
 
 
+def _rows(axis, start, end):
+    """The index of rows `start`..`end` along `axis`."""
+    return (slice(None),) * axis + (slice(start, end),)
+
+
 def run_chain(tmp_dir, chain, feeds, threads, keep=None, phases=None):
     """ORT CPU run of a stage chain from `feeds` ({name: array}: the model's inputs). Row-sliced stages run in 7-8
-    slices (the last one shorter), as the runtime runs them. `keep`: {tensor: (axis, rows) or None}, copies of chain
-    tensors (first `rows` along `axis`, or whole). Returns ({output: array} of the last stage, kept tensors,
+    slices (the last one shorter; more when a slice's live memory would pass SLICE_LIVE_MAX), as the runtime runs them. `keep`: {tensor: [(axis, rows), ...] or None}, copies of
+    chain tensors: the first `rows` along each `axis`, under the key (tensor, axis), or whole, under its name. Returns ({output: array} of the last stage, kept tensors,
     seconds)."""
     env, kept = dict(feeds), {}
     keep = keep or {}
@@ -94,14 +100,28 @@ def run_chain(tmp_dir, chain, feeds, threads, keep=None, phases=None):
         else:
             size, axes = st.rows
             step = max(1, size // 7)  # 7-8 slices, the last one shorter
-            parts = [sess.run(st.outputs, {n: np.ascontiguousarray(v.take(range(r, min(r + step, size)), axis=axes[n]))
-                                           for n, v in feeds.items()}) for r in range(0, size, step)]
-            outs = [np.concatenate([p[k] for p in parts], axis=axes[o]) for k, o in enumerate(st.outputs)]
+            if getattr(st, "memory", None):  # more where they would be large (DeFormer's fusion stages)
+                step = max(1, min(step, SLICE_LIVE_MAX // max(1, st.memory["perRow"])))
+            outs = []
+            for r in range(0, size, step):
+                end = min(r + step, size)
+                part = sess.run(st.outputs, {n: np.ascontiguousarray(v[_rows(axes[n], r, end)]) for n, v in feeds.items()})
+                if not outs:  # written in place: no second copy of a tensor that may be over 1 GB
+                    outs = [np.empty((*p.shape[:axes[o]], size, *p.shape[axes[o] + 1 :]), p.dtype)
+                            for o, p in zip(st.outputs, part)]
+                for o, out, p in zip(st.outputs, outs, part):
+                    out[_rows(axes[o], r, end)] = p
         env.update(zip(st.outputs, outs))
         for n in [*st.inputs, *st.outputs]:
-            if n in keep and n not in kept:
-                cut = keep[n]
-                kept[n] = env[n].copy() if cut is None else np.ascontiguousarray(env[n].take(range(cut[1]), axis=cut[0]))
+            if n not in keep:
+                continue
+            if keep[n] is None:
+                if n not in kept:
+                    kept[n] = env[n].copy()
+                continue
+            for axis, rows in keep[n]:
+                if (n, axis) not in kept:
+                    kept[n, axis] = np.ascontiguousarray(env[n].take(range(rows), axis=axis))
         del sess, outs, feeds
         env = {k: v for k, v in env.items() if k in live_after(chain, i)}
     return {n: env[n] for n in chain[-1].outputs}, kept, time.perf_counter() - t0

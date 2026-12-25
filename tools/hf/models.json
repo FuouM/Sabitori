@@ -1103,6 +1103,58 @@
         "config": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.9/config_musdb18_scnet_large_starrytong.yaml",
         "weights": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.9/SCNet-large_starrytong_fixed.ckpt"
       }
+    },
+    "deformer_s.pt": {
+      "family": "mdxC",
+      "hash": null,
+      "author": "Or Tal, Yossi Adi (Meta FAIR, DeFormer S)",
+      "sourceUrl": "https://huggingface.co/facebook/DeFormer",
+      "license": "CC-BY-NC-4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-nc/4.0/",
+      "note": "Non-commercial use only. The source repo is gated.",
+      "deformer": {
+        "repo": "facebook/DeFormer",
+        "sha256": "b29e871046261030f0d8a589d7d5f6db57b5779897cd9c0c4ede0c9f18dd2718"
+      }
+    },
+    "deformer_m.pt": {
+      "family": "mdxC",
+      "hash": null,
+      "author": "Or Tal, Yossi Adi (Meta FAIR, DeFormer M)",
+      "sourceUrl": "https://huggingface.co/facebook/DeFormer",
+      "license": "CC-BY-NC-4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-nc/4.0/",
+      "note": "Non-commercial use only. The source repo is gated.",
+      "deformer": {
+        "repo": "facebook/DeFormer",
+        "sha256": "71e7349625f591af13ecfb2a6dee3411f80609be7066bb278826ef0952d6f7ae"
+      }
+    },
+    "deformer_paper.pt": {
+      "family": "mdxC",
+      "hash": null,
+      "author": "Or Tal, Yossi Adi (Meta FAIR, DeFormer paper)",
+      "sourceUrl": "https://huggingface.co/facebook/DeFormer",
+      "license": "CC-BY-NC-4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-nc/4.0/",
+      "note": "Non-commercial use only. The source repo is gated.",
+      "deformer": {
+        "repo": "facebook/DeFormer",
+        "sha256": "817259d48fdd71925e966dde29cfc5a0f018b7733fe054d60080de37d0ad8b81"
+      }
+    },
+    "deformer_paper_adv.pt": {
+      "family": "mdxC",
+      "hash": null,
+      "author": "Or Tal, Yossi Adi (Meta FAIR, DeFormer paper, adversarial fine-tuning)",
+      "sourceUrl": "https://huggingface.co/facebook/DeFormer",
+      "license": "CC-BY-NC-4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-nc/4.0/",
+      "note": "Non-commercial use only. The source repo is gated.",
+      "deformer": {
+        "repo": "facebook/DeFormer",
+        "sha256": "5e7c18ff9bf9c1b5e515fb752f804f79cd1b717744fa0323ab06a58f7609ae98"
+      }
     }
   }
 }

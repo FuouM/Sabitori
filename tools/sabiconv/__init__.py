@@ -5,6 +5,7 @@ verifies and writes them.
     uvr          UVR install, model hash and model data (`uvr_dir`, `model_hash`, `model_data`, `secondary_stem`)
     mdxc_uvr     MDX-C model resolution and torch build, as the installed UVR does it
     vr_uvr       VR Architecture resolution and UVR's VR pipeline (golden harness and exporter)
+    deformer     DeFormer checkpoints and upstream code (both downloaded, neither in this repo)
     apollo_uvr   Apollo resolution and UVR's restore loop
     guard        RAM watchdog, reference torch device (VRAM capped)
     rewrites     source rewrites on torch modules: R1 GLU, R5 GroupNorm, R6 Concat trees

@@ -47,7 +47,7 @@ pub const DEFAULT_OVERLAP: usize = 2;
 /// hangs without it), [`ManifestStage::webgpu_pool_factor`] (the WebGPU bound
 /// falls short without it), [`Manifest::stages_pool_factor`] (the DirectML
 /// bound falls short), [`Manifest::normalize`], [`Manifest::subband`], the
-/// Demucs hybrids' [`Manifest::chunking`], `waveInput` and `waveOutput`, and the
+/// Demucs hybrids' and DeFormer's [`Manifest::chunking`], `waveInput` and `waveOutput`, and the
 /// STFT's `center`, `padLeft`, `dropNyquist`, `layout` and `hannInterior` window
 /// (wrong audio). Exports that need none stay format 3.
 pub const FORMATS: std::ops::RangeInclusive<u32> = 3..=4;
@@ -118,7 +118,8 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub normalize: bool,
     /// MSST's demix mode (`utils/model_utils.py` `demix`): absent the generic
-    /// one, `"demucs"` for its `htdemucs` models ([`ChunkMode`]).
+    /// one, `"demucs"` for its `htdemucs` models; `"deformer"` for DeFormer
+    /// ([`ChunkMode`]).
     #[serde(default, skip_serializing_if = "ChunkMode::is_generic")]
     pub chunking: ChunkMode,
     /// Demucs hybrids (with the STFT `layout` `"demucs"`): the chunk's waveform
@@ -136,7 +137,7 @@ pub struct Manifest {
     pub stages_pool_factor: Option<u64>,
 }
 
-/// MSST `demix`'s mode switch (`model_type == 'htdemucs'`).
+/// MSST `demix`'s mode switch (`model_type == 'htdemucs'`), and DeFormer's own overlap-add.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ChunkMode {
@@ -148,6 +149,10 @@ pub enum ChunkMode {
     /// Chunks every `chunk / overlap` summed with weight 1 (no fades, no
     /// border padding), short chunks zero-padded.
     Demucs,
+    /// DeFormer's `Separator`: chunks every `chunk / overlap`, the last one
+    /// flush with the end, weighted by a periodic Hann window of at least
+    /// 0.01; no border padding, a track under one chunk zero-padded.
+    Deformer,
 }
 
 impl ChunkMode {
@@ -1035,10 +1040,29 @@ impl ChunkPass for Transform<'_> {
 
 /// Start of every chunk the demix loop runs (after the border pad).
 fn chunk_starts(len: usize, c: Chunking) -> Vec<usize> {
-    let step = c.chunk / c.overlap;
     let border = c.border();
     let padded = if len > 2 * border && border > 0 { len + 2 * border } else { len };
-    (0..padded).step_by(step.max(1)).collect()
+    padded_starts(padded, c)
+}
+
+/// Start of every chunk of a track of `len` samples, border pad included.
+fn padded_starts(len: usize, c: Chunking) -> Vec<usize> {
+    let step = (c.chunk / c.overlap).max(1);
+    if c.mode != ChunkMode::Deformer {
+        return (0..len).step_by(step).collect();
+    }
+    // inference.py Separator._window_starts
+    let last = len.saturating_sub(c.chunk);
+    let mut starts: Vec<usize> = (0..=last).step_by(step).collect();
+    if starts.last().is_some_and(|&s| s < last) {
+        starts.push(last);
+    }
+    starts
+}
+
+/// DeFormer's overlap-add weight: `torch.hann_window(chunk, periodic=True).clamp_min(1e-2)`.
+fn deformer_window(chunk: usize) -> Vec<f32> {
+    (0..chunk).map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / chunk as f64).cos()).max(1e-2) as f32).collect()
 }
 
 /// Chunk layout of one MDX-C pass.
@@ -1054,11 +1078,11 @@ pub struct Chunking {
 }
 
 impl Chunking {
-    /// Reflect padding on both sides of the track: `chunk - step` (generic mode), none in demucs mode.
+    /// Reflect padding on both sides of the track: `chunk - step` (generic mode), none in the others.
     fn border(&self) -> usize {
         match self.mode {
             ChunkMode::Generic => self.chunk - self.chunk / self.overlap,
-            ChunkMode::Demucs => 0,
+            ChunkMode::Demucs | ChunkMode::Deformer => 0,
         }
     }
 }
@@ -1110,9 +1134,9 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
     ensure!(c.overlap >= 1 && c.batch >= 1 && c.chunk >= 10, "invalid MDX-C chunking {c:?}");
     let chunk = c.chunk;
     let step = chunk / c.overlap;
-    let demucs = c.mode == ChunkMode::Demucs;
-    // demucs mode: every chunk counts 1.0 everywhere (no fades)
-    let fade = if demucs { 0 } else { chunk / 10 };
+    let generic = c.mode == ChunkMode::Generic;
+    // demucs mode: every chunk counts 1.0 everywhere (no fades); DeFormer: one window for every chunk
+    let fade = if generic { chunk / 10 } else { 0 };
     let border = c.border();
     let length_init = mix.len();
     let padded = length_init > 2 * border && border > 0;
@@ -1122,7 +1146,7 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
         [Cow::Borrowed(&mix.l), Cow::Borrowed(&mix.r)]
     };
     let len = channels[0].len();
-    let starts: Vec<usize> = (0..len).step_by(step.max(1)).collect();
+    let starts = padded_starts(len, c);
 
     let (fadein, fadeout) = if fade > 0 { (linspace(0.0, 1.0, fade), linspace(1.0, 0.0, fade)) } else { (Vec::new(), Vec::new()) };
     let mut window_start = vec![1.0f32; chunk];
@@ -1133,6 +1157,11 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
         window_finish[k] *= fadein[k];
         window_middle[k] *= fadein[k];
         window_middle[chunk - fade + k] *= fadeout[k];
+    }
+    if c.mode == ChunkMode::Deformer {
+        window_middle = deformer_window(chunk);
+        window_start.clone_from(&window_middle);
+        window_finish.clone_from(&window_middle);
     }
 
     let (channels, starts) = (&channels, &starts);
@@ -1154,7 +1183,7 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
                         let part = &ch[i..i + length];
                         if length == chunk {
                             batch.extend_from_slice(part);
-                        } else if !demucs && length > chunk / 2 {
+                        } else if generic && length > chunk / 2 {
                             batch.extend(reflect_pad(part, 0, chunk - length));
                         } else {
                             batch.extend_from_slice(part);
@@ -1308,7 +1337,7 @@ mod tests {
         let len = 100_000;
         let mix = Stereo { l: (0..len).map(|i| (i as f32 * 0.01).sin()).collect(), r: (0..len).map(|i| (i as f32 * 0.02).cos()).collect() };
         for batch in [1, 3] {
-            for mode in [ChunkMode::Generic, ChunkMode::Demucs] {
+            for mode in [ChunkMode::Generic, ChunkMode::Demucs, ChunkMode::Deformer] {
                 let c = Chunking { chunk: 8000, overlap: 4, batch, mode };
                 let out = demix(&mix, c, 1, &Identity, &mut |x, _, _| Ok(x.to_vec())).unwrap();
                 assert_eq!(out[0].len(), len);
@@ -1340,6 +1369,37 @@ mod tests {
         assert_eq!(out[0].l[60], 1.5);
         assert_eq!(out[0].l[120], 2.5);
         assert_eq!(out[0].l[220], 4.5);
+    }
+
+    #[test]
+    fn deformer_mode_weighs_chunks_by_a_floored_hann() {
+        let c = Chunking { chunk: 100, overlap: 2, batch: 1, mode: ChunkMode::Deformer };
+        // Separator._window_starts: the last window is flush with the end; one window when the track is shorter
+        assert_eq!(chunk_starts(230, c), [0, 50, 100, 130]);
+        assert_eq!(chunk_starts(200, c), [0, 50, 100]);
+        assert_eq!(chunk_starts(60, c), [0]);
+        let w = deformer_window(100);
+        assert_eq!((w[0], w[50]), (0.01, 1.0));
+        let mix = Stereo { l: vec![0.5; 230], r: vec![0.5; 230] };
+        let mut k = 0.0;
+        let out = demix(&mix, c, 1, &Identity, &mut |x, _, _| {
+            k += 1.0;
+            Ok(vec![k; x.len()])
+        })
+        .unwrap();
+        assert_eq!(out[0].l.len(), 230);
+        assert!((out[0].l[0] - 1.0).abs() < 1e-6);
+        let mean = |i: usize| {
+            let (n, d) = [0, 50, 100, 130]
+                .iter()
+                .enumerate()
+                .filter(|&(_, &s)| (s..s + 100).contains(&i))
+                .fold((0.0, 0.0), |(n, d), (j, &s)| (n + w[i - s] * (j + 1) as f32, d + w[i - s]));
+            n / d
+        };
+        for i in [60, 135, 149, 199, 229] {
+            assert!((out[0].l[i] - mean(i)).abs() < 1e-5, "sample {i}: {} != {}", out[0].l[i], mean(i));
+        }
     }
 
     /// demucs `_spec` / `_ispec` at n_fft 16, hop 4 (every bin kept, so the inverse can be exact): chunk 41 is

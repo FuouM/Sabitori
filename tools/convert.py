@@ -44,7 +44,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from sabiconv import guard, mdxc_uvr, msst, uvr as uvr_mod
+from sabiconv import deformer, guard, mdxc_uvr, msst, uvr as uvr_mod
 from sabiconv.cli import (Phases, add_common_args, default_models_dir, existing_export, export_dir, log, partial_dir,
                           run_jobs, select_models)
 from sabiconv.graph import fold_graph
@@ -55,7 +55,7 @@ from sabiconv.rewrites import export_rewrites
 from sabiconv.stages import chain_live, export_stage, trace_pass
 from sabiconv.verify import check_sdr, cpu_session, run_chain, sdr_db, verify_chunk
 
-CONVERTER_VERSION = "0.11.0"
+CONVERTER_VERSION = "0.12.0"
 VARIANT_ROWS = 4  # bands each R9 time-stage graph is checked on (bands are independent)
 # model type (UVR class, or MSST model_type for `--msst` checkpoints) -> module in `families/`, imported on first use
 FAMILIES = {BS: "roformer", BS2: "roformer", MEL: "roformer", SCNET: "scnet", MDX23C: "mdx23c", BANDIT: "bandit",
@@ -63,7 +63,7 @@ FAMILIES = {BS: "roformer", BS2: "roformer", MEL: "roformer", SCNET: "scnet", MD
             "scnet_tran": "scnet_msst", "scnet_masked": "scnet_msst", "dttnet": "dttnet",
             "segm_models": "spec_unet", "swin_upernet": "spec_unet", "sc_former": "sc_former",
             "scnet_roformer": "sc_former", "mel_band_roformer": "roformer_msst", "mdx23c": "mdx23c", "scnet": "scnet",
-            "htdemucs": "htdemucs", "sub_roformer": "sub_roformer"}
+            "htdemucs": "htdemucs", "sub_roformer": "sub_roformer", "deformer": "deformer"}
 
 
 def family(model_type):
@@ -245,12 +245,15 @@ def convert_one(info, a, uvr):
     t_start = time.perf_counter()
     phases = Phases()
     fam = family(info.model_type)
-    from_msst = info.kind == "msst"
+    from_msst, from_deformer = info.kind == "msst", info.kind == "deformer"
     with phases("build"):
-        model = msst.build_model(info, fam.build_msst) if from_msst else mdxc_uvr.build_model(info)
+        model = (msst.build_model(info, fam.build_msst) if from_msst else deformer.build_model(info) if from_deformer
+                 else mdxc_uvr.build_model(info))
     # MSST's demix runs its config's chunk; --dim-t is UVR's segment size (find_hop_size * (N - 1)) for either source
     if from_msst and info.model_type == "htdemucs" and a.dim_t is not None:
         raise SystemExit(f"{info.name}: --dim-t does not apply to MSST's demucs mode (chunk = samplerate * segment)")
+    if from_deformer and a.dim_t is not None:
+        raise SystemExit(f"{info.name}: --dim-t does not apply to DeFormer (its window is part of the architecture)")
     chunk = (msst.chunk_size(info.cfg, info.model_type) if from_msst and a.dim_t is None
              else mdxc_uvr.chunk_size(info.cfg, a.dim_t))
     geo = Geometry(info, model, chunk)
@@ -350,13 +353,14 @@ def convert_one(info, a, uvr):
     # stage whole. Each check feeds all of a graph's inputs and compares its first output. An end-to-end ORT CPU
     # run per variant took ~1 min each; `--verify-plans` still runs those for every coarse plan.
     # A DirectML variant is checked on the first VARIANT_ROWS rows along its stage's own row axis (time stages: bands
-    # on axis 0; freq stages: frames, e.g. axis 1); a tensor two such stages cut on different axes is kept whole.
+    # on axis 0; freq stages: frames, e.g. axis 1); a tensor two such stages cut on different axes keeps both cuts
+    # (whole, DeFormer-M's 14 slot tensors would take 15 GB).
     axes = {}
     for st in stages:
         if st.directml_file:
             for n in [*st.inputs, st.outputs[0]]:
                 axes.setdefault(n, set()).add(st.rows[1][n])
-    keep = {n: (next(iter(a)), VARIANT_ROWS) if len(a) == 1 else None for n, a in axes.items()}
+    keep = {n: [(axis, VARIANT_ROWS) for axis in sorted(a)] for n, a in axes.items()}
     for st in stages:
         if st.webgpu_file:
             keep.update(dict.fromkeys([*st.inputs, st.outputs[0]]))
@@ -377,7 +381,8 @@ def convert_one(info, a, uvr):
     t0 = time.perf_counter()
     def head(st, n):
         """The first VARIANT_ROWS rows of kept tensor `n` along stage `st`'s row axis (kept whole or already cut)."""
-        return np.ascontiguousarray(kept[n].take(range(VARIANT_ROWS), axis=st.rows[1][n]))
+        axis = st.rows[1][n]
+        return np.ascontiguousarray(kept[n].take(range(VARIANT_ROWS), axis=axis)) if n in kept else kept[n, axis]
 
     dml = [graph_check(st.directml_file, {n: head(st, n) for n in st.inputs}, {st.outputs[0]: head(st, st.outputs[0])})
            for st in stages if st.directml_file]
@@ -411,6 +416,7 @@ def convert_one(info, a, uvr):
         "input": "spec",
         "output": "spec_out",
         **({"waveInput": "mix", "waveOutput": "wave_out", "chunking": "demucs"} if wave else {}),
+        **({"chunking": "deformer"} if from_deformer else {}),
         "stages": [stage_entry(tmp_dir, st) for st in stages],
         "plans": plan_entries(tmp_dir, plans, variants.pool_factor),
         **({"stagesPoolFactor": variants.stages_pool_factor} if variants.stages_pool_factor else {}),
@@ -425,7 +431,9 @@ def convert_one(info, a, uvr):
         "targetInstrument": info.target,
         **({"normalize": True} if from_msst and msst.normalize(info.cfg) else {}),
         "converter": {"version": CONVERTER_VERSION,
-                      "modelSource": f"MSST@{msst.MSST_COMMIT}" if from_msst else mdxc_uvr.MODEL_SOURCE[info.model_type]},
+                      "modelSource": (f"MSST@{msst.MSST_COMMIT}" if from_msst
+                                      else f"facebookresearch/DeFormer@{deformer.DEFORMER_COMMIT[:10]}" if from_deformer
+                                      else mdxc_uvr.MODEL_SOURCE[info.model_type])},
         "verify": {"cpuSdrDb": sdr, "chunkSeconds": round(geo.chunk / rate, 3),
                    **{f"{k}CpuSdrDb": v for k, v in checks.items() if k != "main"}},
     }
@@ -447,6 +455,9 @@ def main():
     p.add_argument("--msst", action="store_true",
                    help="convert the MSST checkpoints of tools/hf/models.json (entries with an `msst` block; downloaded "
                         "into .references/msst-weights) instead of the UVR install's")
+    p.add_argument("--deformer", action="store_true",
+                   help="convert Meta's DeFormer checkpoints of tools/hf/models.json (entries with a `deformer` block; "
+                        "gated on Hugging Face, see sabiconv/deformer.py)")
     p.add_argument("--verify-plans", action="store_true",
                    help="also run every coarse plan (whole DirectML graph, WebGPU layers) end to end on ORT CPU "
                         "(minutes; the whole graph needs ~10 GB of RAM)")
@@ -457,6 +468,9 @@ def main():
         # UVR's resampler loads a non-44.1 kHz --verify-audio; the MSST models themselves need no UVR install
         uvr = a.uvr_dir or os.environ.get("SABITORI_UVR_DIR")
         models = msst.scan(a.model, ported)
+    elif a.deformer:
+        uvr = a.uvr_dir or os.environ.get("SABITORI_UVR_DIR")
+        models = deformer.scan(a.model)
     else:
         uvr = uvr_mod.uvr_dir(a.uvr_dir)
         models = select_models(mdxc_uvr.scan(uvr), a.model, mdxc_uvr.mdx_models_dir(uvr))
