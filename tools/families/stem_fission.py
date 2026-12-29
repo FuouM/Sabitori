@@ -60,7 +60,7 @@ from torchaudio.functional import melscale_fbanks
 from . import Plans
 
 CPU_STAGE_PASS = True  # one chunk's stage tensors plus 4 GB of weights leave no room on smaller GPUs
-PASS_ROWS = 32  # untraced (the stage pass), row-sliced stages run on this many rows at a time
+PASS_ROWS = 4  # untraced (the stage pass), row-sliced stages run on this many rows only
 VERIFY_PLANS = False
 SCORES_MAX = 9 << 20  # F1: attention scores of one query chunk, bytes per row
 ENCODER_SCORES_MAX = 32 << 20  # F1, the encoder's
@@ -291,7 +291,9 @@ def _rotary_of_grid(encoder, steps):
 
 
 class Rows(nn.Module):
-    """A row-sliced stage: `run` on rows of any height. Untraced (the stage pass) on PASS_ROWS rows at a time."""
+    """A row-sliced stage: `run` on rows of any height. Untraced, on the first PASS_ROWS rows, repeated to the full
+    height: the stage pass only gives later stages something of the right shape to be traced on, and a pass of v1-Large
+    takes minutes on CPU."""
 
     def __init__(self, in_axes, out_axis):
         super().__init__()
@@ -301,14 +303,8 @@ class Rows(nn.Module):
         rows = xs[0].shape[self.in_axes[0]]
         if torch.jit.is_tracing() or rows <= PASS_ROWS:
             return self.run(*xs)
-        out = None
-        for i in range(0, rows, PASS_ROWS):
-            n = min(PASS_ROWS, rows - i)
-            y = self.run(*(x.narrow(axis, i, n) for x, axis in zip(xs, self.in_axes)))
-            if out is None:
-                out = y.new_empty([rows if d == self.out_axis else s for d, s in enumerate(y.shape)])
-            out.narrow(self.out_axis, i, n).copy_(y)
-        return out
+        y = self.run(*(x.narrow(axis, 0, PASS_ROWS) for x, axis in zip(xs, self.in_axes)))
+        return y.index_select(self.out_axis, torch.arange(rows) % PASS_ROWS)
 
 
 class Condition(nn.Module):
