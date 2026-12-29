@@ -43,7 +43,7 @@ INDEX_FORMAT = 1
 FAMILIES = ("mdxNet", "mdxC", "vr", "apollo")  # catalog::Family order
 FAMILY_TITLES = {"mdxNet": "MDX-Net",
                  "mdxC": "MDX-C (Roformer, SCNet, MDX23C, Bandit; MSST: BS-Conformer, BS-Mamba2, DTTNet, SCNet "
-                         "variants, Segmentation Models, Swin UperNet)",
+                         "variants, Segmentation Models, Swin UperNet; Stem Fission)",
                  "vr": "VR Architecture",
                  "apollo": "Apollo (restoration)"}
 FORMATS = {"mdxNet": (1,), "mdxC": MDXC_FORMATS, "vr": (2,), "apollo": (3,)}  # manifest formats read per family

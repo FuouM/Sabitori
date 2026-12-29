@@ -94,18 +94,19 @@ def run_chain(tmp_dir, chain, feeds, threads, keep=None, phases=None):
     t0 = time.perf_counter()
     for i, st in enumerate(chain):
         sess = cpu_session(os.path.join(tmp_dir, st.file), threads, arena=st.rows is not None)
-        feeds = {n: env[n] for n in st.inputs}
+        feeds = {g: env[n] for g, n in zip(st.graph_inputs, st.inputs)}  # by the graph's own names
         if st.rows is None:
-            outs = sess.run(st.outputs, feeds)
+            outs = sess.run(st.graph_outputs, feeds)
         else:
             size, axes = st.rows
+            in_axes = {g: axes[n] for g, n in zip(st.graph_inputs, st.inputs)}
             step = max(1, size // 7)  # 7-8 slices, the last one shorter
             if getattr(st, "memory", None):  # more where they would be large (DeFormer's fusion stages)
                 step = max(1, min(step, SLICE_LIVE_MAX // max(1, st.memory["perRow"])))
             outs = []
             for r in range(0, size, step):
                 end = min(r + step, size)
-                part = sess.run(st.outputs, {n: np.ascontiguousarray(v[_rows(axes[n], r, end)]) for n, v in feeds.items()})
+                part = sess.run(st.graph_outputs, {g: np.ascontiguousarray(v[_rows(in_axes[g], r, end)]) for g, v in feeds.items()})
                 if not outs:  # written in place: no second copy of a tensor that may be over 1 GB
                     outs = [np.empty((*p.shape[:axes[o]], size, *p.shape[axes[o] + 1 :]), p.dtype)
                             for o, p in zip(st.outputs, part)]

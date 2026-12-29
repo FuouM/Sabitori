@@ -6,6 +6,7 @@ verifies and writes them.
     mdxc_uvr     MDX-C model resolution and torch build, as the installed UVR does it
     vr_uvr       VR Architecture resolution and UVR's VR pipeline (golden harness and exporter)
     deformer     DeFormer checkpoints and upstream code (both downloaded, neither in this repo)
+    stem_fission Stem Fission models (weights downloaded, upstream's code vendored)
     apollo_uvr   Apollo resolution and UVR's restore loop
     guard        RAM watchdog, reference torch device (VRAM capped)
     rewrites     source rewrites on torch modules: R1 GLU, R5 GroupNorm, R6 Concat trees
@@ -28,6 +29,7 @@ for _path in (
     os.path.join(TOOLS, "vendor"),  # librosa092_mel
     os.path.join(TOOLS, "vendor", "msst"),  # `models.*` as MSST imports them
     os.path.join(TOOLS, "vendor", "demucs"),  # `demucs.*` (MSST's demucs4ht.py, the Demucs .th checkpoints)
+    os.path.join(TOOLS, "vendor", "stem_fission"),  # `stem_fission.*` (Meta's Stem Fission)
     os.path.join(TOOLS, "vendor", "uvr"),  # `lib_v5.*` (MDX23C, VR)
     os.path.join(TOOLS, "vendor", "lucidrains"),  # `bs_roformer.*` (BS-Roformer v2)
     os.path.join(TOOLS, "golden"),  # resampy022, librosa09

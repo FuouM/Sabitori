@@ -13,6 +13,9 @@
 # convert.py --msst, golden tools/golden/msst_reference.py (MSST's own demix); no UVR install needed.
 # -Deformer: MODEL is a DeFormer checkpoint of tools/hf/models.json (an entry with a `deformer` block, gated on Hugging
 # Face): convert.py --deformer, golden tools/golden/deformer_reference.py (Meta's Separator); no UVR install needed.
+# -StemFission: MODEL is a Stem Fission model of tools/hf/models.json (an entry with a `stemFission` block): convert.py
+# --stem-fission, golden tools/golden/stem_fission_reference.py (Meta's StemSeparator); no UVR install needed. The clip's
+# length must be a multiple of 4 s (see the reference script).
 param(
     [Parameter(Mandatory)][string]$Model,
     [string]$Backends = 'directml,webgpu',
@@ -21,7 +24,8 @@ param(
     [string]$UvrDir = $env:SABITORI_UVR_DIR,
     [string]$Cli = 'target\debug\sabitori-cli.exe',
     [switch]$Msst,
-    [switch]$Deformer
+    [switch]$Deformer,
+    [switch]$StemFission
 )
 $ErrorActionPreference = 'Stop'
 [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
@@ -39,12 +43,12 @@ $Floors = @{
     'htdemucs_6s.th'                                      = 95  # quiet piano stem: 96.0-98.2 dB (clip44)
 }
 $ProbeRows = 8          # rows a sliced stage is probed with
-$SeparateTimeout = 900  # seconds per separate run
+$SeparateTimeout = if ($StemFission) { 5400 } else { 900 }  # seconds per separate run (v1-Large: 9 passes per chunk)
 $ProbeTimeout = 300     # seconds per probe
 $IdenticalDb = 999     # SDR recorded for a channel identical to the golden
 
-if ($Msst -and $Deformer) { throw '-Msst and -Deformer exclude each other' }
-$Hub = $Msst -or $Deformer  # a models.json checkpoint, not one of the UVR install
+if (@($Msst, $Deformer, $StemFission | Where-Object { $_ }).Count -gt 1) { throw '-Msst, -Deformer and -StemFission exclude each other' }
+$Hub = $Msst -or $Deformer -or $StemFission  # a models.json checkpoint, not one of the UVR install
 if (-not $Hub) {
     if (-not $UvrDir) { throw 'set SABITORI_UVR_DIR (the UVR install) or pass -UvrDir' }
     $env:SABITORI_UVR_DIR = $UvrDir
@@ -152,11 +156,11 @@ $folders = @(
 $hit = $null
 $hubArg = @()
 if ($Hub) {
-    # convert.py --msst|--deformer --list downloads the checkpoint into .references (checksum checked)
-    $source = if ($Msst) { 'msst' } else { 'deformer' }
-    $hit = @{ Converter = 'convert.py'; Reference = "${source}_reference.py" }
+    # convert.py --msst|--deformer|--stem-fission --list downloads the checkpoint into .references (checksum checked)
+    $source = if ($Msst) { 'msst' } elseif ($Deformer) { 'deformer' } else { 'stem-fission' }
+    $hit = @{ Converter = 'convert.py'; Reference = "$($source.Replace('-', '_'))_reference.py" }
     $hubArg = @("--$source")
-    $code = Invoke-Native $Py @((Join-Path $Root 'tools\convert.py'), "--$source", '--list', '--model', $Model) (Join-Path $StateDir 'list.txt') (Join-Path $StateDir 'list.err') 1800
+    $code = Invoke-Native $Py @((Join-Path $Root 'tools\convert.py'), "--$source", '--list', '--model', $Model) (Join-Path $StateDir 'list.txt') (Join-Path $StateDir 'list.err') $(if ($StemFission) { 7200 } else { 1800 })
     if ($code -ne 0) { throw "convert.py --$source --list failed for $Model (exit $code): $(Get-Content (Join-Path $StateDir 'list.err') -Raw)" }
     $ModelFile = Get-ChildItem -LiteralPath (Join-Path $Root ".references\$source-weights") -File | Where-Object { $_.Extension -ne '.checked' } | Where-Object { $_.BaseName -eq $Name -or $_.Name -eq $Model } | Select-Object -First 1 -ExpandProperty FullName
     if (-not $ModelFile) { throw "$Model was not downloaded into .references\$source-weights" }
@@ -233,6 +237,7 @@ if ($Msst) {
     $refArgs = @('--overlap', '2', '--device', $refDevice)
 }
 if ($Deformer) { $refArgs = @('--overlap', '2', '--device', 'cuda') }
+if ($StemFission) { $refArgs = @('--overlap', '2', '--device', 'cuda') }
 $refScript = Join-Path $Root "tools\golden\$($detect.reference)"
 $clipSha = Get-FileSha $Clip
 $clipBase = [IO.Path]::GetFileNameWithoutExtension($Clip)

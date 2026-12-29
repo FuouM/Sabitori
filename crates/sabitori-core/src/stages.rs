@@ -276,6 +276,10 @@ pub struct Stage {
     /// Tensor names: a feed of [`Runner::run`] or an earlier stage's output.
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
+    /// The graph's own names of `inputs` and `outputs`, in order: the same,
+    /// except where a graph runs again on other tensors.
+    pub graph_inputs: Vec<String>,
+    pub graph_outputs: Vec<String>,
     /// The row axis of every input and output and the planned slice height;
     /// `None`: the stage runs whole.
     pub slices: Option<(StageRows, usize)>,
@@ -377,8 +381,10 @@ pub struct Runner {
     /// Error label (`"MDX-C stage 3 (...)"`).
     family: &'static str,
     stages: Vec<Stage>,
-    /// One session per stage.
+    /// One session per distinct graph (with its pinned dims and fusion).
     sessions: Vec<Model>,
+    /// Per stage: index into `sessions`.
+    session_of: Vec<usize>,
     /// Distinct stage-produced tensor names (index = slot id).
     names: Vec<String>,
     /// Per stage: input slot id (`None` = feed).
@@ -426,9 +432,20 @@ impl Runner {
         mut check: impl FnMut(&Stage, &Session) -> Result<()>,
     ) -> Result<Self> {
         let cfg = &crate::gpu_safety::for_export(cfg, dir)?;
-        let models: Vec<_> = stages
+        // Stages running the same graph the same way share its session.
+        let same = |a: &Stage, b: &Stage| a.graph == b.graph && a.dims == b.dims && a.dml_graph_fusion == b.dml_graph_fusion;
+        let mut distinct: Vec<usize> = Vec::new();
+        let mut session_of = Vec::with_capacity(stages.len());
+        for (i, stage) in stages.iter().enumerate() {
+            session_of.push(distinct.iter().position(|&d| same(&stages[d], stage)).unwrap_or(distinct.len()));
+            if session_of[i] == distinct.len() {
+                distinct.push(i);
+            }
+        }
+        let models: Vec<_> = distinct
             .iter()
-            .map(|stage| {
+            .map(|&i| {
+                let stage = &stages[i];
                 let mut stage_cfg = cfg.clone();
                 stage_cfg.dml_graph_fusion &= stage.dml_graph_fusion;
                 stage_cfg.dimension_overrides.retain(|(n, _)| !stage.dims.iter().any(|(d, _)| d == n));
@@ -438,8 +455,8 @@ impl Runner {
             .collect();
         let threads = (default_cpu_threads() / 2).max(1);
         let sessions = rt.sessions(&models, threads, &|| guard.check())?;
-        for (stage, session) in stages.iter().zip(&sessions) {
-            check(stage, session)?;
+        for (stage, &s) in stages.iter().zip(&session_of) {
+            check(stage, &sessions[s])?;
         }
         let mut names: Vec<String> = Vec::new();
         for stage in &stages {
@@ -511,6 +528,7 @@ impl Runner {
             family,
             stages,
             sessions,
+            session_of,
             names,
             in_slots,
             out_slots,
@@ -536,12 +554,13 @@ impl Runner {
     pub fn run(&mut self, feeds: &[(&str, &[i64], &[f32])], b: &mut Tensors, run: &RunOptions) -> Result<()> {
         b.sync(&self.names);
         let family = self.family;
-        for (i, (stage, session)) in self.stages.iter().zip(self.sessions.iter_mut()).enumerate() {
+        for (i, stage) in self.stages.iter().enumerate() {
+            let session = &mut self.sessions[self.session_of[i]];
             let what = || format!("{family} stage {i} ({})", stage.name);
             let mut written: Vec<(usize, Data)> = Vec::with_capacity(stage.outputs.len());
             {
                 let mut inputs: Vec<(&str, Input)> = Vec::with_capacity(stage.inputs.len());
-                for (name, &in_slot) in stage.inputs.iter().zip(&self.in_slots[i]) {
+                for ((name, graph_name), &in_slot) in stage.inputs.iter().zip(&stage.graph_inputs).zip(&self.in_slots[i]) {
                     let input = if let Some(slot) = in_slot {
                         let d = b.slots[slot].as_ref().with_context(|| format!("stage {i}: no tensor {name:?}"))?;
                         match d {
@@ -553,11 +572,11 @@ impl Runner {
                             feeds.iter().find(|f| f.0 == name).with_context(|| format!("stage {i}: no feed {name:?}"))?;
                         Input::Host(shape, data)
                     };
-                    inputs.push((name, input));
+                    inputs.push((graph_name, input));
                 }
                 if self.whole[i] {
                     let device = self.device.as_ref().filter(|_| self.on_device[i].contains(&true));
-                    run_whole(session, &inputs, &stage.outputs, &self.out_slots[i], &self.on_device[i], device, &mut written, run)
+                    run_whole(session, &inputs, &stage.graph_outputs, &self.out_slots[i], &self.on_device[i], device, &mut written, run)
                         .with_context(what)?;
                 } else {
                     let (sr, r) = stage.slices.as_ref().with_context(|| format!("stage {i}: not sliced"))?;
@@ -577,7 +596,7 @@ impl Runner {
                     run_sliced(
                         session,
                         &host,
-                        &stage.outputs,
+                        &stage.graph_outputs,
                         &self.out_slots[i],
                         sr,
                         axes,

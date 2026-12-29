@@ -223,6 +223,8 @@ impl VrModel {
             name: manifest.onnx.clone(),
             inputs: vec![manifest.input.clone()],
             outputs: vec![manifest.output.clone()],
+            graph_inputs: vec![manifest.input.clone()],
+            graph_outputs: vec![manifest.output.clone()],
             slices: None,
             dims: vec![(BATCH_DIM.to_owned(), batch as i64)],
             dml_graph_fusion: true,

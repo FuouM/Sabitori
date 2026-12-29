@@ -5,7 +5,8 @@ A family module defines:
     GEOMETRY         the STFT the model runs, read from the built module by `convert.py` Geometry: "roformer"
                      (`stft_kwargs`), "scnet" (`stft_config`, rect window, padRight), "mdx23c" (`stft`), "bandit"
                      (torchaudio Spectrogram), or a function (model, chunk) -> {n_fft, hop, win, normalized, window,
-                     pad_right[, pad_mode, normalization]} in the manifest's terms
+                     pad_right[, pad_mode, normalization]} in the manifest's terms; `wave_input`: the graph also reads
+                     the chunk's waveform as `mix`
     CPU_STAGE_PASS   the stage pass that feeds the exports runs on CPU whatever `--device` says
     VERIFY_PLANS     every coarse plan is run end to end on ORT CPU by default (else only with `--verify-plans`)
     rewrites()       context manager: family-specific source rewrites active while tracing and exporting

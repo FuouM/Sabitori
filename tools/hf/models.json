@@ -1155,6 +1155,72 @@
         "repo": "facebook/DeFormer",
         "sha256": "5e7c18ff9bf9c1b5e515fb752f804f79cd1b717744fa0323ab06a58f7609ae98"
       }
+    },
+    "stem-fission-v1-Small": {
+      "family": "mdxC",
+      "hash": null,
+      "author": "Reuben Dunn, Labinot Polisi, Zhentian Qian, Jiahui Cheng, Gene-Ping Yang (Meta, Stem Fission v1-Small)",
+      "sourceUrl": "https://huggingface.co/facebook/stem-fission",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/stem-fission/blob/main/LICENSE",
+      "note": "The audio encoder's weights derive from PupuM2D (MIT).",
+      "stemFission": {
+        "model": "v1-Small"
+      }
+    },
+    "stem-fission-v1-Large": {
+      "family": "mdxC",
+      "hash": null,
+      "author": "Reuben Dunn, Labinot Polisi, Zhentian Qian, Jiahui Cheng, Gene-Ping Yang (Meta, Stem Fission v1-Large)",
+      "sourceUrl": "https://huggingface.co/facebook/stem-fission",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/stem-fission/blob/main/LICENSE",
+      "note": "The audio encoder's weights derive from PupuM2D (MIT). Three refinement passes, upstream's high and highest quality.",
+      "stemFission": {
+        "model": "v1-Large",
+        "passes": 3
+      }
+    },
+    "stem-fission-v1-Large-1pass": {
+      "family": "mdxC",
+      "hash": null,
+      "author": "Reuben Dunn, Labinot Polisi, Zhentian Qian, Jiahui Cheng, Gene-Ping Yang (Meta, Stem Fission v1-Large)",
+      "sourceUrl": "https://huggingface.co/facebook/stem-fission",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/stem-fission/blob/main/LICENSE",
+      "note": "The audio encoder's weights derive from PupuM2D (MIT). One refinement pass, upstream's medium quality.",
+      "stemFission": {
+        "model": "v1-Large",
+        "passes": 1
+      }
+    },
+    "stem-fission-v1-Large-vocals": {
+      "family": "mdxC",
+      "hash": null,
+      "author": "Reuben Dunn, Labinot Polisi, Zhentian Qian, Jiahui Cheng, Gene-Ping Yang (Meta, Stem Fission v1-Large)",
+      "sourceUrl": "https://huggingface.co/facebook/stem-fission",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/stem-fission/blob/main/LICENSE",
+      "note": "The audio encoder's weights derive from PupuM2D (MIT). Only the vocals network, three refinement passes.",
+      "stemFission": {
+        "model": "v1-Large",
+        "stems": [
+          "vocals"
+        ],
+        "passes": 3
+      }
+    },
+    "stem-fission-dereverb-v1-Large": {
+      "family": "mdxC",
+      "hash": null,
+      "author": "Reuben Dunn, Labinot Polisi, Zhentian Qian, Jiahui Cheng, Gene-Ping Yang (Meta, Stem Fission dereverb-v1-Large)",
+      "sourceUrl": "https://huggingface.co/facebook/stem-fission",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/facebookresearch/stem-fission/blob/main/LICENSE",
+      "note": "The audio encoder's weights derive from PupuM2D (MIT). Takes isolated vocals.",
+      "stemFission": {
+        "model": "dereverb-v1-Large"
+      }
     }
   }
 }

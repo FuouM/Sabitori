@@ -8,8 +8,9 @@ import shutil
 # 0.1.1) do not know and would silently ignore: the `msst` block, a stage's `directmlUnfused` (ignored, the GPU
 # hangs), a stage's `webgpuPoolFactor` or the top-level `stagesPoolFactor` (ignored, the bound falls short of the
 # peak), the STFT's
-# `center`/`padLeft`/`dropNyquist`/`layout`/window `hannInterior`, or the Demucs hybrids' and DeFormer's
-# `chunking`/`waveInput`/`waveOutput` (ignored, wrong audio). Exports that
+# `center`/`padLeft`/`dropNyquist`/`layout`/window `hannInterior`, a repeated stage's `graphInputs`/`graphOutputs`, or
+# the `chunking`/`waveInput`/`waveOutput` of the Demucs hybrids, DeFormer and Stem Fission (ignored, wrong audio).
+# Readers before Stem Fission refuse its exports by their `chunking`. Exports that
 # need none of it stay format 3, byte-identical.
 MDXC_FORMATS = (3, 4)
 
@@ -19,7 +20,7 @@ def mdxc_format(m):
     stft = m.get("stft", {})
     new = ("msst" in m or m.get("normalize")
            or any(k in m for k in ("chunking", "waveInput", "waveOutput", "subband", "stagesPoolFactor"))
-           or any(s.get("directmlUnfused") or "webgpuPoolFactor" in s for p in [m, *m.get("plans", [])] for s in p.get("stages", []))
+           or any(s.get("directmlUnfused") or "webgpuPoolFactor" in s or "graphInputs" in s for p in [m, *m.get("plans", [])] for s in p.get("stages", []))
            or any(k in stft for k in ("center", "padLeft", "dropNyquist", "layout")) or stft.get("window") == "hannInterior")
     return 4 if new else 3
 
@@ -36,6 +37,8 @@ def stage_entry(out_dir, st):
     if st.webgpu_pool_factor:
         e["webgpuPoolFactor"] = st.webgpu_pool_factor
     e["inputs"], e["outputs"] = st.inputs, st.outputs
+    if st.repeats:
+        e["graphInputs"], e["graphOutputs"] = st.graph_inputs, st.graph_outputs
     if st.rows:
         e["rows"] = {"size": st.rows[0], "axes": st.rows[1]}
     e["memory"], e["weights"] = st.memory, os.path.getsize(os.path.join(out_dir, st.file))

@@ -38,6 +38,33 @@ class Stage:
         # a measured WebGPU pool factor for this stage's run (manifest `webgpuPoolFactor`), when the planner's 3.5x
         # is too low
         self.webgpu_pool_factor = None
+        self.repeats = None  # the stage whose graph this one runs again (`again`)
+
+    def again(self, inputs, outputs):
+        """This stage's graph run once more, on other tensors (Stem Fission's refinement passes): `inputs` and `outputs`
+        stand for this stage's, in order. Nothing is exported or measured twice, and the runtime loads one session for
+        all runs (manifest `graphInputs` / `graphOutputs`)."""
+        names = dict(zip([*self.inputs, *self.outputs], [*inputs, *outputs]))
+        rows = (self.rows[0], {names[n]: axis for n, axis in self.rows[1].items()}) if self.rows else None
+        st = Stage(self.file, self.module, inputs, outputs, rows, self.chunk)
+        st.repeats = self
+        return st
+
+    @property
+    def graph_inputs(self):
+        """The graph's own names of `inputs`."""
+        return self.repeats.inputs if self.repeats else self.inputs
+
+    @property
+    def graph_outputs(self):
+        return self.repeats.outputs if self.repeats else self.outputs
+
+    def copy_graph(self):
+        """Takes over what became known of the repeated stage's graph since `again`: variants, flags, memory."""
+        if self.repeats:
+            for k in ("webgpu_file", "directml_file", "directml_unfused", "webgpu_pool_factor", "memory", "webgpu_memory"):
+                if hasattr(self.repeats, k):
+                    setattr(self, k, getattr(self.repeats, k))
 
 
 def live_after(chain, i):
@@ -49,13 +76,21 @@ def live_after(chain, i):
 def trace_pass(stages, feeds, device):
     """Each stage's trace inputs: the activations before it (from `feeds`, {name: tensor}: the model's inputs), from
     the stages' torch forward on `device`; sliced stages are traced on TRACE_ROWS rows of them (tracing runs the
-    forward on CPU: at full height the exports took minutes). Returns (trace args per stage, full shape of every
-    chain tensor)."""
+    forward on CPU: at full height the exports took minutes). A repeated stage (`Stage.again`) does not run: nothing is
+    traced from it, and zeros of its outputs' shapes stand in for what later stages are traced on. Returns (trace args
+    per stage, None for a repeated one; full shape of every chain tensor)."""
     for st in stages:
         st.module.to(device)
     env = {n: v.to(device) for n, v in feeds.items()}
     shapes, trace_args = {n: list(v.shape) for n, v in feeds.items()}, []
     for i, st in enumerate(stages):
+        if st.repeats:
+            trace_args.append(None)
+            for n, first in zip(st.outputs, st.repeats.outputs):
+                shapes[n] = shapes[first]
+                env[n] = torch.zeros(shapes[n], device=device)
+            env = {k: v for k, v in env.items() if k in live_after(stages, i)}
+            continue
         full = [env[n] for n in st.inputs]
         small = [v.narrow(st.rows[1][n], 0, min(TRACE_ROWS, st.rows[0])) for n, v in zip(st.inputs, full)] if st.rows else full
         trace_args.append([v.cpu().clone() for v in small])  # SCNet's fusion layers add in place
@@ -63,7 +98,7 @@ def trace_pass(stages, feeds, device):
         for n, v in zip(st.outputs, outs if isinstance(outs, tuple) else (outs,)):
             env[n], shapes[n] = v, list(v.shape)
         env = {k: v for k, v in env.items() if k in live_after(stages, i)}
-    del env, full, small, outs
+    env = full = small = outs = None
     for st in stages:
         st.module.to("cpu")
     if device.type == "cuda":

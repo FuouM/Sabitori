@@ -121,7 +121,8 @@ class ModelInfo:
     model_type: str | None = None  # effective UVR class (BS, BS2, MEL, SCNET, MDX23C, BANDIT; None if unsupported)
     reason: str | None = None  # why unsupported
     kind: str = "uvr"  # "uvr": the UVR install's model data and YAML; "msst": an MSST checkpoint (sabiconv.msst);
-    # "deformer": a DeFormer release checkpoint (sabiconv.deformer)
+    # "deformer": a DeFormer release checkpoint (sabiconv.deformer); "stemFission": a Stem Fission model
+    # (sabiconv.stem_fission)
     msst_config: dict | None = None  # kind "msst": the YAML as MSST ships it (`cfg` spells the stems as UVR does)
 
     @property

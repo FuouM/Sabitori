@@ -47,7 +47,8 @@ pub const DEFAULT_OVERLAP: usize = 2;
 /// hangs without it), [`ManifestStage::webgpu_pool_factor`] (the WebGPU bound
 /// falls short without it), [`Manifest::stages_pool_factor`] (the DirectML
 /// bound falls short), [`Manifest::normalize`], [`Manifest::subband`], the
-/// Demucs hybrids' and DeFormer's [`Manifest::chunking`], `waveInput` and `waveOutput`, and the
+/// Demucs hybrids', DeFormer's and Stem Fission's [`Manifest::chunking`], `waveInput` and `waveOutput`,
+/// a repeated stage's [`ManifestStage::graph_inputs`] and `graphOutputs`, and the
 /// STFT's `center`, `padLeft`, `dropNyquist`, `layout` and `hannInterior` window
 /// (wrong audio). Exports that need none stay format 3.
 pub const FORMATS: std::ops::RangeInclusive<u32> = 3..=4;
@@ -118,12 +119,13 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub normalize: bool,
     /// MSST's demix mode (`utils/model_utils.py` `demix`): absent the generic
-    /// one, `"demucs"` for its `htdemucs` models; `"deformer"` for DeFormer
-    /// ([`ChunkMode`]).
+    /// one, `"demucs"` for its `htdemucs` models; `"deformer"` for DeFormer;
+    /// `"stemFission"` and `"stemFissionFlush"` for Stem Fission ([`ChunkMode`]).
     #[serde(default, skip_serializing_if = "ChunkMode::is_generic")]
     pub chunking: ChunkMode,
-    /// Demucs hybrids (with the STFT `layout` `"demucs"`): the chunk's waveform
-    /// `[1, 2, chunk]` the graph also reads (its time branch).
+    /// The chunk's waveform `[1, 2, chunk]`, which the graph also reads: the
+    /// Demucs hybrids' time branch (with the STFT `layout` `"demucs"`), Stem
+    /// Fission's audio encoder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wave_input: Option<String>,
     /// Demucs hybrids: the stems' waveforms `[1, N, 2, chunk]` the last stage
@@ -137,7 +139,7 @@ pub struct Manifest {
     pub stages_pool_factor: Option<u64>,
 }
 
-/// MSST `demix`'s mode switch (`model_type == 'htdemucs'`), and DeFormer's own overlap-add.
+/// MSST `demix`'s mode switch (`model_type == 'htdemucs'`), and DeFormer's and Stem Fission's own overlap-adds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ChunkMode {
@@ -153,11 +155,42 @@ pub enum ChunkMode {
     /// flush with the end, weighted by a periodic Hann window of at least
     /// 0.01; no border padding, a track under one chunk zero-padded.
     Deformer,
+    /// Stem Fission's `StemSeparator` with `extend_edges`: [`Generic`](Self::Generic)
+    /// except that chunks holding only the padding after the track are not
+    /// run, and that every chunk reaching the end keeps its full weight there
+    /// (it matters only to a track too short for the border padding).
+    ///
+    /// Upstream's audio encoder reads a short last chunk as it is; here it
+    /// reads the padded chunk (graphs have one input length). Only the part of
+    /// a track in such a chunk differs: under `chunk / overlap` at its end,
+    /// none when its length is a multiple of the step, all of a track shorter
+    /// than a chunk.
+    StemFission,
+    /// `StemSeparator` without `extend_edges` (dereverb): the starts of
+    /// [`Deformer`](Self::Deformer), linear fades over `chunk / 10` except at
+    /// the track's ends; a track under one chunk zero-padded (and read so by
+    /// the audio encoder, as in [`StemFission`](Self::StemFission)).
+    StemFissionFlush,
 }
 
 impl ChunkMode {
     fn is_generic(&self) -> bool {
         *self == Self::Generic
+    }
+
+    /// Linear fades over `chunk / 10`.
+    fn fades(self) -> bool {
+        matches!(self, Self::Generic | Self::StemFission | Self::StemFissionFlush)
+    }
+
+    /// The track reflect-padded on both sides, short chunks too.
+    fn reflects(self) -> bool {
+        matches!(self, Self::Generic | Self::StemFission)
+    }
+
+    /// The last chunk is flush with the end of the track.
+    fn flush(self) -> bool {
+        matches!(self, Self::Deformer | Self::StemFissionFlush)
     }
 }
 
@@ -211,6 +244,14 @@ pub struct ManifestStage {
     /// Tensor names: the manifest `input` or an earlier stage's output.
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
+    /// The graph's own names of `inputs`, in order, where the stage runs an
+    /// earlier stage's graph again on other tensors (Stem Fission's refinement
+    /// passes); absent: `inputs`. One session serves every such stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_inputs: Option<Vec<String>>,
+    /// Likewise of `outputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_outputs: Option<Vec<String>>,
     /// The stage is row-independent along `axis` of every input and output;
     /// its graph leaves that axis free (dimension `rows`), and it runs in slices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,13 +413,20 @@ impl Manifest {
         ensure!(!m.stems.is_empty(), "{}: no stems", path.display());
         let demucs = m.stft.layout.as_deref() == Some("demucs");
         ensure!(
-            demucs == m.wave_input.is_some() && demucs == m.wave_output.is_some(),
+            demucs == m.wave_output.is_some() && (!demucs || m.wave_input.is_some()),
             "{}: the STFT layout demucs and waveInput/waveOutput come together",
             path.display()
         );
+        ensure!(m.wave_input.is_none() || m.subband.is_none(), "{}: waveInput with the subband frontend", path.display());
         for (what, stages) in std::iter::once(("stage", &m.stages)).chain(m.plans.iter().map(|p| ("plan stage", &p.stages))) {
             let mut known: Vec<&str> = std::iter::once(m.input.as_str()).chain(m.wave_input.as_deref()).collect();
             for (i, s) in stages.iter().enumerate() {
+                ensure!(
+                    s.graph_inputs.as_ref().is_none_or(|g| g.len() == s.inputs.len())
+                        && s.graph_outputs.as_ref().is_none_or(|g| g.len() == s.outputs.len()),
+                    "{}: {what} {i} names another number of graph tensors",
+                    path.display()
+                );
                 for name in &s.inputs {
                     ensure!(known.contains(&name.as_str()), "{}: {what} {i} reads {name:?} before any stage writes it", path.display());
                 }
@@ -433,7 +481,12 @@ impl Plan {
             cache_slices: true,
         });
         let fit = stages::fit(&candidates, backend, budget)?;
-        Ok(Self { coarse: coarse.get(fit.candidate).copied(), rows: fit.rows, estimate: fit.estimate })
+        let coarse = coarse.get(fit.candidate).copied();
+        // Back from distinct graphs ([`parts`]) to stages.
+        let stages = coarse.map_or(&m.stages, |k| &m.plans[k].stages);
+        let graphs = distinct(stages);
+        let rows = stages.iter().map(|s| fit.rows[graphs.iter().position(|g| same_graph(g, s)).unwrap()]).collect();
+        Ok(Self { coarse, rows, estimate: fit.estimate })
     }
 
     /// The stage list this plan runs and whether DirectML fuses its graphs.
@@ -451,10 +504,27 @@ fn fused(stages: &[ManifestStage]) -> bool {
     !stages.iter().any(|s| s.directml_unfused)
 }
 
-/// The planner's view of `stages` on `backend`.
+/// Both stages run one graph the same way: one session serves both ([`Runner::load`]).
+fn same_graph(a: &ManifestStage, b: &ManifestStage) -> bool {
+    a.onnx == b.onnx && a.directml_unfused == b.directml_unfused
+}
+
+/// The first stage running each distinct graph of `stages`.
+fn distinct(stages: &[ManifestStage]) -> Vec<&ManifestStage> {
+    let mut out: Vec<&ManifestStage> = Vec::with_capacity(stages.len());
+    for s in stages {
+        if !out.iter().any(|o| same_graph(o, s)) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// The planner's view of `stages` on `backend`: each graph once, however often it runs (its session holds one copy of
+/// the weights and one pool).
 fn parts(stages: &[ManifestStage], backend: Backend) -> Vec<Part<'_>> {
-    stages
-        .iter()
+    distinct(stages)
+        .into_iter()
         .map(|s| {
             let (_, memory, weights) = s.for_backend(backend);
             Part { graph: &s.onnx, rows: s.rows.as_ref().map(|r| r.size), memory, weights, webgpu_pool_factor: s.webgpu_pool_factor }
@@ -489,7 +559,7 @@ impl MdxcModel {
             }
             None => {
                 let (stft, norm) = manifest.stft.transform().with_context(|| dir.display().to_string())?;
-                if manifest.wave_input.is_some() {
+                if manifest.wave_output.is_some() {
                     // STFT layout demucs (Manifest::read): the padded chunk's frames but the first and last two.
                     let d = DemucsLayout::new(stft.hop, manifest.chunk);
                     ensure!(
@@ -531,6 +601,8 @@ impl MdxcModel {
                 name: s.onnx.clone(),
                 inputs: s.inputs.clone(),
                 outputs: s.outputs.clone(),
+                graph_inputs: s.graph_inputs.clone().unwrap_or_else(|| s.inputs.clone()),
+                graph_outputs: s.graph_outputs.clone().unwrap_or_else(|| s.outputs.clone()),
                 slices: s.rows.clone().zip(*rows),
                 // Static slice height: GPU EPs get fixed shapes.
                 dims: rows.iter().map(|&r| ("rows".to_owned(), r as i64)).collect(),
@@ -549,22 +621,24 @@ impl MdxcModel {
                 }
                 shape
             };
-            if stage.inputs.contains(&manifest.input) {
-                let input = shape_of(session.inputs(), &manifest.input)?;
+            let graph_input = |name: &str| stage.inputs.iter().position(|n| n == name).map(|i| &stage.graph_inputs[i]);
+            let graph_output = |name: &str| stage.outputs.iter().position(|n| n == name).map(|i| &stage.graph_outputs[i]);
+            if let Some(name) = graph_input(&manifest.input) {
+                let input = shape_of(session.inputs(), name)?;
                 let want = expect(&manifest.input, input_dims.clone());
                 ensure!(input == want, "{graph}: input shape {input:?}, expected {want:?}");
             }
-            if stage.outputs.contains(&manifest.output) {
-                let output = shape_of(session.outputs(), &manifest.output)?;
+            if let Some(name) = graph_output(&manifest.output) {
+                let output = shape_of(session.outputs(), name)?;
                 let want = expect(&manifest.output, output_dims.clone());
                 ensure!(output == want, "{graph}: output shape {output:?}, expected {want:?}");
             }
             let (chunk, n) = (manifest.chunk as i64, manifest.stems.len() as i64);
-            if let Some(name) = manifest.wave_input.as_ref().filter(|w| stage.inputs.contains(w)) {
+            if let Some(name) = manifest.wave_input.as_deref().and_then(graph_input) {
                 let input = shape_of(session.inputs(), name)?;
                 ensure!(input == [1, 2, chunk], "{graph}: waveform input shape {input:?}, expected [1, 2, {chunk}]");
             }
-            if let Some(name) = manifest.wave_output.as_ref().filter(|w| stage.outputs.contains(w)) {
+            if let Some(name) = manifest.wave_output.as_deref().and_then(graph_output) {
                 let output = shape_of(session.outputs(), name)?;
                 ensure!(output == [1, n, 2, chunk], "{graph}: waveform output shape {output:?}, expected [1, {n}, 2, {chunk}]");
             }
@@ -802,9 +876,10 @@ impl ChunkPass for Pass<'_> {
 
 /// One chunk's STFT into the graph's spectrogram layout `[2, bins, frames,
 /// re/im]` (divided by `norm`) and the stems' iSTFT back (`length = chunk`).
-/// With STFT layout demucs, demucs' `_spec` / `_ispec`; the input then also
-/// carries the chunk's waveform after the spectrogram, the output the stems'
-/// waveforms after theirs, which add to the iSTFT.
+/// With [`Manifest::wave_input`] the input also carries the chunk's waveform
+/// after the spectrogram. With STFT layout demucs, demucs' `_spec` / `_ispec`,
+/// and the output carries the stems' waveforms after their spectrograms, which
+/// add to the iSTFT.
 struct Transform<'a> {
     stft: &'a Stft,
     norm: f32,
@@ -815,6 +890,8 @@ struct Transform<'a> {
     pad_right: usize,
     stems: usize,
     demucs: Option<DemucsLayout>,
+    /// The input also carries the chunk's waveform ([`Manifest::wave_input`]).
+    wave_input: bool,
 }
 
 /// Frame tile size for cache-friendly spectrogram scatter/gather.
@@ -838,7 +915,17 @@ struct TransformWork {
 impl<'a> Transform<'a> {
     fn new(stft: &'a Stft, norm: f32, m: &Manifest) -> Self {
         let demucs = (m.stft.layout.as_deref() == Some("demucs")).then(|| DemucsLayout::new(stft.hop, m.chunk));
-        Self { stft, norm, bins: stft.bins(), frames: m.dim_t, chunk: m.chunk, pad_right: m.pad_right, stems: m.stems.len(), demucs }
+        Self {
+            stft,
+            norm,
+            bins: stft.bins(),
+            frames: m.dim_t,
+            chunk: m.chunk,
+            pad_right: m.pad_right,
+            stems: m.stems.len(),
+            demucs,
+            wave_input: m.wave_input.is_some(),
+        }
     }
 
     fn spec_dims(&self) -> [i64; 5] {
@@ -941,8 +1028,10 @@ impl ChunkPass for Transform<'_> {
             return;
         }
         // Every element is written below; no need to clear what the buffer held.
-        spec.resize(n * len, 0.0);
-        for (k, spec) in spec.chunks_exact_mut(len).enumerate() {
+        spec.resize(n * len + if self.wave_input { n * 2 * chunk } else { 0 }, 0.0);
+        let (specs, waves) = spec.split_at_mut(n * len);
+        waves.copy_from_slice(&x[..waves.len()]);
+        for (k, spec) in specs.chunks_exact_mut(len).enumerate() {
             for (c, spec_ch) in spec.chunks_exact_mut(ch_len).enumerate() {
                 let src = &x[(k * 2 + c) * chunk..][..chunk];
                 let seg: &[f32] = if self.pad_right == 0 {
@@ -1041,17 +1130,20 @@ impl ChunkPass for Transform<'_> {
 /// Start of every chunk the demix loop runs (after the border pad).
 fn chunk_starts(len: usize, c: Chunking) -> Vec<usize> {
     let border = c.border();
-    let padded = if len > 2 * border && border > 0 { len + 2 * border } else { len };
-    padded_starts(padded, c)
+    if len > 2 * border && border > 0 { padded_starts(len + 2 * border, border, c) } else { padded_starts(len, 0, c) }
 }
 
-/// Start of every chunk of a track of `len` samples, border pad included.
-fn padded_starts(len: usize, c: Chunking) -> Vec<usize> {
+/// Start of every chunk of a track of `len` samples, border pad (`border` samples on both sides) included.
+fn padded_starts(len: usize, border: usize, c: Chunking) -> Vec<usize> {
     let step = (c.chunk / c.overlap).max(1);
-    if c.mode != ChunkMode::Deformer {
+    if c.mode == ChunkMode::StemFission {
+        // MSST also runs the chunks that hold nothing but the padding after the track
+        return (0..len - border).step_by(step).collect();
+    }
+    if !c.mode.flush() {
         return (0..len).step_by(step).collect();
     }
-    // inference.py Separator._window_starts
+    // DeFormer's inference.py Separator._window_starts; Stem Fission's pipeline.py _separate_song
     let last = len.saturating_sub(c.chunk);
     let mut starts: Vec<usize> = (0..=last).step_by(step).collect();
     if starts.last().is_some_and(|&s| s < last) {
@@ -1078,12 +1170,9 @@ pub struct Chunking {
 }
 
 impl Chunking {
-    /// Reflect padding on both sides of the track: `chunk - step` (generic mode), none in the others.
+    /// Reflect padding on both sides of the track: `chunk - step` (generic mode and Stem Fission), none in the others.
     fn border(&self) -> usize {
-        match self.mode {
-            ChunkMode::Generic => self.chunk - self.chunk / self.overlap,
-            ChunkMode::Demucs | ChunkMode::Deformer => 0,
-        }
+        if self.mode.reflects() { self.chunk - self.chunk / self.overlap } else { 0 }
     }
 }
 
@@ -1134,9 +1223,9 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
     ensure!(c.overlap >= 1 && c.batch >= 1 && c.chunk >= 10, "invalid MDX-C chunking {c:?}");
     let chunk = c.chunk;
     let step = chunk / c.overlap;
-    let generic = c.mode == ChunkMode::Generic;
+    let reflect = c.mode.reflects();
     // demucs mode: every chunk counts 1.0 everywhere (no fades); DeFormer: one window for every chunk
-    let fade = if generic { chunk / 10 } else { 0 };
+    let fade = if c.mode.fades() { chunk / 10 } else { 0 };
     let border = c.border();
     let length_init = mix.len();
     let padded = length_init > 2 * border && border > 0;
@@ -1146,9 +1235,10 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
         [Cow::Borrowed(&mix.l), Cow::Borrowed(&mix.r)]
     };
     let len = channels[0].len();
-    let starts = padded_starts(len, c);
+    let starts = padded_starts(len, if padded { border } else { 0 }, c);
 
     let (fadein, fadeout) = if fade > 0 { (linspace(0.0, 1.0, fade), linspace(1.0, 0.0, fade)) } else { (Vec::new(), Vec::new()) };
+    let mut window_whole = vec![1.0f32; chunk];
     let mut window_start = vec![1.0f32; chunk];
     let mut window_middle = vec![1.0f32; chunk];
     let mut window_finish = vec![1.0f32; chunk];
@@ -1160,6 +1250,7 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
     }
     if c.mode == ChunkMode::Deformer {
         window_middle = deformer_window(chunk);
+        window_whole.clone_from(&window_middle);
         window_start.clone_from(&window_middle);
         window_finish.clone_from(&window_middle);
     }
@@ -1183,7 +1274,7 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
                         let part = &ch[i..i + length];
                         if length == chunk {
                             batch.extend_from_slice(part);
-                        } else if generic && length > chunk / 2 {
+                        } else if reflect && length > chunk / 2 {
                             batch.extend(reflect_pad(part, 0, chunk - length));
                         } else {
                             batch.extend_from_slice(part);
@@ -1215,9 +1306,15 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
                 let _ola = profile::span("mdxc.ola");
                 for (j, &start) in group.iter().enumerate() {
                     let l = (len - start).min(chunk);
+                    // Which chunks keep their full weight at the end: MSST's the one no other follows, Stem Fission's all
+                    // that reach it.
+                    let last = match c.mode {
+                        ChunkMode::StemFission | ChunkMode::StemFissionFlush => start + chunk >= len,
+                        _ => start + step >= len,
+                    };
                     let window = if start == 0 {
-                        &window_start
-                    } else if start + step >= len {
+                        if last && c.mode != ChunkMode::Generic { &window_whole } else { &window_start }
+                    } else if last {
                         &window_finish
                     } else {
                         &window_middle
@@ -1337,7 +1434,7 @@ mod tests {
         let len = 100_000;
         let mix = Stereo { l: (0..len).map(|i| (i as f32 * 0.01).sin()).collect(), r: (0..len).map(|i| (i as f32 * 0.02).cos()).collect() };
         for batch in [1, 3] {
-            for mode in [ChunkMode::Generic, ChunkMode::Demucs, ChunkMode::Deformer] {
+            for mode in [ChunkMode::Generic, ChunkMode::Demucs, ChunkMode::Deformer, ChunkMode::StemFission, ChunkMode::StemFissionFlush] {
                 let c = Chunking { chunk: 8000, overlap: 4, batch, mode };
                 let out = demix(&mix, c, 1, &Identity, &mut |x, _, _| Ok(x.to_vec())).unwrap();
                 assert_eq!(out[0].len(), len);
@@ -1402,6 +1499,100 @@ mod tests {
         }
     }
 
+    /// StemSeparator._separate_song's chunks and weights: a model returning each chunk's number, against the same sum
+    /// written out from upstream's `_window`.
+    #[test]
+    fn stem_fission_modes_weigh_chunks_as_upstream() {
+        let chunk = 100;
+        let fade = linspace(0.0, 1.0, chunk / 10);
+        for (mode, overlap, len) in [
+            (ChunkMode::StemFission, 2, 330),
+            (ChunkMode::StemFission, 4, 330),
+            // too short for the border padding: several chunks reach the end
+            (ChunkMode::StemFission, 4, 120),
+            (ChunkMode::StemFission, 2, 60),
+            (ChunkMode::StemFissionFlush, 2, 230),
+            (ChunkMode::StemFissionFlush, 4, 120),
+            (ChunkMode::StemFissionFlush, 2, 60),
+        ] {
+            let (hop, extend) = (chunk / overlap, mode == ChunkMode::StemFission);
+            let margin = chunk - hop;
+            let padding = if extend && len > 2 * margin { margin } else { 0 };
+            let total_len = len + 2 * padding;
+            let starts: Vec<usize> = if extend {
+                (0..padding + len).step_by(hop).collect()
+            } else {
+                let last = len.saturating_sub(chunk);
+                (0..last).step_by(hop).chain([last]).collect()
+            };
+            let (mut total, mut weight) = (vec![0.0f32; total_len], vec![0.0f32; total_len]);
+            for (k, &start) in starts.iter().enumerate() {
+                let end = (start + chunk).min(total_len);
+                let mut window = vec![1.0f32; end - start];
+                if start > 0 {
+                    window.iter_mut().zip(&fade).for_each(|(w, f)| *w = *f);
+                }
+                if end < total_len {
+                    window.iter_mut().rev().zip(&fade).for_each(|(w, f)| *w = *f);
+                }
+                for (i, w) in window.iter().enumerate() {
+                    total[start + i] += w * (k + 1) as f32;
+                    weight[start + i] += w;
+                }
+            }
+            let c = Chunking { chunk, overlap, batch: 1, mode };
+            assert_eq!(chunk_starts(len, c), starts, "{mode:?} overlap {overlap}, {len} samples");
+            let mix = Stereo { l: vec![0.5; len], r: vec![0.5; len] };
+            let mut k = 0.0;
+            let out = demix(&mix, c, 1, &Identity, &mut |x, _, _| {
+                k += 1.0;
+                Ok(vec![k; x.len()])
+            })
+            .unwrap();
+            assert_eq!(out[0].len(), len);
+            for (i, got) in out[0].l.iter().enumerate() {
+                let want = total[padding + i] / weight[padding + i];
+                assert!((got - want).abs() < 1e-5, "{mode:?} overlap {overlap}, {len} samples, sample {i}: {got} != {want}");
+            }
+        }
+    }
+
+    /// A graph that runs again on other tensors counts once in the plan, and each of its stages gets its slices.
+    #[test]
+    fn repeated_graphs_are_planned_once() {
+        let stage = |onnx: &str, input: &str, output: &str, graph: &str, rows: &str| {
+            format!(
+                r#"{{"onnx": "{onnx}", "inputs": ["{input}"], "outputs": ["{output}"]{graph}, "weights": 1073741824,
+                    "memory": {{"perRow": 1048576, "fixed": 0, "widestPerRow": 0, "widestFixed": 0}}{rows}}}"#
+            )
+        };
+        let rows = |a: &str, b: &str| format!(r#", "rows": {{"size": 64, "axes": {{"{a}": 0, "{b}": 0}}}}"#);
+        let manifest = |stages: &[String]| -> Manifest {
+            serde_json::from_str(&format!(
+                r#"{{"format": 4, "modelType": "stem_fission", "source": {{"file": "m", "hash": "h", "config": "c"}}, "uvrData": {{}},
+                "input": "spec", "output": "spec_out", "waveInput": "mix", "chunking": "stemFission",
+                "sampleRate": 44100, "chunk": 4096, "padRight": 0, "dimT": 5,
+                "stft": {{"nFft": 1024, "hop": 1024, "window": "hann", "normalized": false}},
+                "stems": ["A"], "instruments": ["A"], "targetInstrument": null, "stages": [{}]}}"#,
+                stages.join(", ")
+            ))
+            .unwrap()
+        };
+        let again = r#", "graphInputs": ["spec"], "graphOutputs": ["a"]"#;
+        let once = manifest(&[stage("s.onnx", "spec", "a", "", &rows("spec", "a")), stage("t.onnx", "a", "spec_out", "", "")]);
+        let twice = manifest(&[
+            stage("s.onnx", "spec", "a", "", &rows("spec", "a")),
+            stage("s.onnx", "a", "b", again, &rows("a", "b")),
+            stage("t.onnx", "b", "spec_out", "", ""),
+        ]);
+        assert_eq!(twice.chunking, ChunkMode::StemFission);
+        for backend in [Backend::Directml, Backend::Webgpu] {
+            let (a, b) = (Plan::fit(&once, backend, 8 << 30).unwrap(), Plan::fit(&twice, backend, 8 << 30).unwrap());
+            assert_eq!(a.estimate, b.estimate, "{backend:?}");
+            assert_eq!(b.rows, [a.rows[0], a.rows[0], None], "{backend:?}");
+        }
+    }
+
     /// demucs `_spec` / `_ispec` at n_fft 16, hop 4 (every bin kept, so the inverse can be exact): chunk 41 is
     /// reflect-padded by 6 and 6 + 3 to 56 samples, whose centred frames 2..13 the graph sees.
     #[test]
@@ -1411,7 +1602,7 @@ mod tests {
         let d = DemucsLayout::new(4, chunk);
         assert_eq!((d.pad, d.extra, d.frames, d.padded(chunk)), (6, 3, 11, 56));
         let (bins, frames) = (9, 11);
-        let t = Transform { stft: &stft, norm: 4.0, bins, frames, chunk, pad_right: 0, stems: 1, demucs: Some(d) };
+        let t = Transform { stft: &stft, norm: 4.0, bins, frames, chunk, pad_right: 0, stems: 1, demucs: Some(d), wave_input: true };
         let x: Vec<f32> = (0..2 * chunk).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
         let mut w = t.work();
         let mut input = Vec::new();

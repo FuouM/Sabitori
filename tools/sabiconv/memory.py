@@ -83,6 +83,9 @@ class Measured:
     def stages(self, stages, shapes):
         """Sets `memory` (and `webgpu_memory`) of every stage; kind: module type and input shapes."""
         for st in stages:
+            if st.repeats:
+                st.copy_graph()
+                continue
             kind = (type(st.module).__name__, tuple(tuple(shapes[n]) for n in st.inputs))
             st.memory = self(st.file, kind, st.rows is not None)
             if st.webgpu_file:
