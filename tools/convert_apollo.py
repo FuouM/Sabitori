@@ -182,7 +182,7 @@ def convert_one(info, chunk_size, a, uvr):
     if C % hop:
         raise ValueError(f"chunk {C} is not a whole number of hops ({hop})")
     out_dir = export_dir(a.out, info.name, f"c{chunk_size}")
-    if skipped := existing_export(out_dir, a.force, info.name, MANIFEST_FORMAT):
+    if skipped := existing_export(out_dir, a.force, info.name, (MANIFEST_FORMAT,)):
         return skipped
     log(f"{info.name}: {info.config_name} {info.params}, chunk {chunk_size} s, T {frames}")
 
@@ -197,7 +197,7 @@ def convert_one(info, chunk_size, a, uvr):
     tmp_dir = partial_dir(out_dir)
     t0 = time.perf_counter()
     with export_rewrites(), roformer_sliced():
-        trace_args, shapes = trace_pass(stages, spec, torch.device("cpu"))
+        trace_args, shapes = trace_pass(stages, {"spec": spec}, torch.device("cpu"))
         for st, args in zip(stages, trace_args):
             export_stage(tmp_dir, st.module, args, st.file, st.inputs, st.outputs, st.rows)
     t_export = round(time.perf_counter() - t0, 1)
@@ -242,7 +242,8 @@ def convert_one(info, chunk_size, a, uvr):
 
     def verify(chain):
         """ORT CPU run of a stage chain (`run_chain`), torch.istft (CPU), SDR against the torch forward."""
-        got, _, t_ort = run_chain(tmp_dir, chain, spec.numpy(), a.threads)
+        got, _, t_ort = run_chain(tmp_dir, chain, {"spec": spec.numpy()}, a.threads)
+        got = got["spec_out"]
         got = torch.from_numpy(got)[0, 0]  # [2, F, T, 2]
         est = torch.istft(torch.view_as_complex(got.contiguous()), n_fft=win, hop_length=hop, window=window, length=C)
         est = est.unsqueeze(0).numpy()

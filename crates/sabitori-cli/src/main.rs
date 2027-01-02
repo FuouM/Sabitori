@@ -9,13 +9,14 @@ use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
-use sabitori_core::{catalog, update};
+use sabitori_core::{catalog, gpu_safety, update};
 use serde::Serialize;
 use yojin::{
     calibrate::calibrate,
     guard::gib,
     probe::{ProbeIo, ProbeReport, probe},
     runtime::{Backend, EpDevice, Runtime, SessionConfig, default_cpu_threads},
+    safety::{Ledger, Policy, Proofs, utc},
 };
 
 #[derive(Parser)]
@@ -52,6 +53,11 @@ enum Command {
         /// Timed warm runs after the first; the median and the fastest are reported.
         #[arg(long, default_value_t = 1)]
         runs: usize,
+        /// GPU backends: run the graph even when no proof says it runs there (its first run may hang
+        /// the GPU; prove one graph per process). A run that ends records a proof in the models dir's
+        /// GPU safety ledger.
+        #[arg(long)]
+        prove: bool,
     },
     /// Measure a model's memory pool factor: load and run it (guarded, one session at a time)
     /// at every combination of the given dimension sizes; peak VRAM (GPU) or private commit
@@ -66,6 +72,19 @@ enum Command {
         /// Sizes of a free input dimension: NAME=A,B,C (repeatable; every combination is a point).
         #[arg(long = "dim", value_parser = parse_dim_sizes, required = true)]
         dims: Vec<(String, Vec<i64>)>,
+    },
+    /// GPU safety ledger of the models dir: the lockout, faults, first runs in progress and the
+    /// proofs recorded on this machine. A GPU backend runs only graphs proven on it; the first GPU
+    /// fault locks GPU work until it is cleared here.
+    GpuSafety {
+        /// Clear the lockout (after checking the GPU; a reboot may be needed after a driver reset).
+        #[arg(long)]
+        clear: bool,
+        /// Also forget the recorded faults.
+        #[arg(long, requires = "clear")]
+        clear_faults: bool,
+        #[command(subcommand)]
+        action: Option<GpuSafetyAction>,
     },
     /// Separate audio files into stems: one model or an ensemble, with UVR's secondary models,
     /// vocal splitter, deverb and denoise model.
@@ -121,6 +140,56 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum GpuSafetyAction {
+    /// Write the proofs recorded on this machine to FILE (a contribution for the published exports).
+    Export {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Add the proofs of FILE (a contribution) to the `gpu-proofs.json` of every export holding a
+    /// graph they prove (matched by sha256).
+    Merge {
+        file: PathBuf,
+        /// Models dir to merge into. Default: the models dir.
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+    },
+    /// Add this machine's proofs of the graphs in the export folder DIR to its `gpu-proofs.json`.
+    Ship { dir: PathBuf },
+    /// Forget the proofs of graphs (e.g. one recorded by a run during which the GPU failed
+    /// unnoticed): they go from this machine's ledger and from the `gpu-proofs.json` of every
+    /// export in the models dir and of the named folders. Those graphs need a new proof to run on
+    /// a GPU backend.
+    Forget {
+        /// Export folders (every .onnx in them), .onnx files or graph sha256s.
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Prove export folders' graphs on GPU backends on this machine: each graph not yet proven on
+    /// this adapter runs in its own guarded `probe --prove` process (its first run may hang the
+    /// GPU). Stops at the first GPU fault or lockout. Each export then ships the proofs of its
+    /// graphs in its `gpu-proofs.json`.
+    Prove {
+        /// Export folders.
+        #[arg(required_unless_present = "all")]
+        dirs: Vec<PathBuf>,
+        /// Every export in the models dir.
+        #[arg(long, conflicts_with = "dirs")]
+        all: bool,
+        /// GPU backends to prove (repeatable): directml, webgpu. Default: both.
+        #[arg(long = "backend", value_parser = parse_backend)]
+        backends: Vec<Backend>,
+        /// GPU adapter index.
+        #[arg(long, default_value_t = 0)]
+        adapter: u32,
+        /// Seconds one probe may take; a probe past it is killed, which locks GPU work (its first
+        /// run did not end).
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+}
+
 /// Session options shared by `probe` and `calibrate`.
 #[derive(Args)]
 struct SessionArgs {
@@ -139,13 +208,14 @@ struct SessionArgs {
 }
 
 impl SessionArgs {
-    fn config(&self, backend: Backend) -> SessionConfig {
+    fn config(&self, backend: Backend) -> Result<SessionConfig> {
         let mut session = SessionConfig::new(backend);
         session.adapter = self.adapter;
         session.cpu_threads = self.threads;
         session.dml_graph_fusion = !self.no_fusion;
         session.webgpu_vulkan = self.vulkan;
-        session
+        session.safety = Some(gpu_safety::safety(Policy::Proven)?);
+        Ok(session)
     }
 }
 
@@ -178,7 +248,14 @@ fn main() -> ExitCode {
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
             if json {
-                println!("{}", serde_json::json!({ "error": format!("{e:#}") }));
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "error": format!("{e:#}"),
+                        "gpuFault": gpu_safety::is_gpu_fault(&e),
+                        "unproven": gpu_safety::is_unproven(&e),
+                    })
+                );
             } else {
                 eprintln!("error: {e:#}");
             }
@@ -191,11 +268,15 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<bool> {
     match cli.command {
         Command::Backends => backends(cli.json),
-        Command::Probe { model, backends, session, dims, feeds, dump, runs } => {
+        Command::Probe { model, backends, session, dims, feeds, dump, runs, prove } => {
             let backends = if backends.is_empty() { Backend::ALL.to_vec() } else { backends };
-            let mut session = session.config(Backend::Cpu);
+            let mut session = session.config(Backend::Cpu)?;
             session.dimension_overrides = dims;
-            probe_cmd(cli.json, &model, &backends, &session, &ProbeIo { feeds, dump, runs })
+            // A graph of an export folder: the folder's shipped proofs count.
+            if let Some(dir) = model.parent() {
+                session = gpu_safety::for_export(&session, dir)?;
+            }
+            probe_cmd(cli.json, &model, &backends, &session, &ProbeIo { feeds, dump, runs, prove })
         }
         Command::Calibrate { model, backend, session, dims } => {
             // Every combination of the sizes, the last dimension varying fastest.
@@ -211,8 +292,13 @@ fn run(cli: Cli) -> Result<bool> {
                     })
                     .collect()
             });
-            calibrate_cmd(cli.json, &model, &session.config(backend), &points)
+            let mut cfg = session.config(backend)?;
+            if let Some(dir) = model.parent() {
+                cfg = gpu_safety::for_export(&cfg, dir)?;
+            }
+            calibrate_cmd(cli.json, &model, &cfg, &points)
         }
+        Command::GpuSafety { clear, clear_faults, action } => gpu_safety_cmd(cli.json, clear, clear_faults, action),
         Command::Separate(a) => separate_cmd::separate(cli.json, *a),
         Command::Compare(a) => separate_cmd::compare(cli.json, a),
         Command::Models => models_cmd(cli.json),
@@ -236,6 +322,234 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Command::PackageMdx { models, uvr_dir } => package_mdx_cmd(cli.json, &models, uvr_dir.or_else(catalog::uvr_dir_from_env)),
     }
+}
+
+fn gpu_safety_cmd(json: bool, clear: bool, clear_faults: bool, action: Option<GpuSafetyAction>) -> Result<bool> {
+    let ledger = gpu_safety::ledger()?;
+    match action {
+        Some(GpuSafetyAction::Export { out }) => {
+            let proofs = ledger.local_proofs()?;
+            proofs.write(&out)?;
+            eprintln!("{} proof(s) written to {}", proofs.proofs.len(), out.display());
+            if json {
+                println!("{}", serde_json::json!({ "out": out, "proofs": proofs.proofs.len() }));
+            }
+            return Ok(true);
+        }
+        Some(GpuSafetyAction::Merge { file, models_dir }) => {
+            anyhow::ensure!(file.is_file(), "{} not found", file.display());
+            let proofs = Proofs::read(&file)?;
+            let models_dir = match models_dir {
+                Some(d) => d,
+                None => catalog::models_dir()?,
+            };
+            let ledger = Ledger::new(models_dir.join(gpu_safety::LEDGER));
+            let merged = gpu_safety::ship_all(&ledger, &models_dir, &proofs.proofs)?;
+            report_shipped(json, &merged)?;
+            return Ok(true);
+        }
+        Some(GpuSafetyAction::Ship { dir }) => {
+            let added = gpu_safety::ship(&ledger, &dir, &ledger.local_proofs()?.proofs)?;
+            report_shipped(json, &[(dir, added)])?;
+            return Ok(true);
+        }
+        Some(GpuSafetyAction::Forget { targets }) => {
+            let f = gpu_safety::forget(&ledger, &catalog::models_dir()?, &targets)?;
+            eprintln!("{} graph(s): {} proof(s) forgotten in {}", f.graphs.len(), f.local, ledger.path().display());
+            for (dir, n) in &f.shipped {
+                eprintln!("{}: {n} proof(s) forgotten in {}", dir.display(), gpu_safety::PROOFS);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&f)?);
+            }
+            return Ok(true);
+        }
+        Some(GpuSafetyAction::Prove { dirs, all, backends, adapter, timeout }) => {
+            let dirs = if all { gpu_safety::exports(&catalog::models_dir()?)? } else { dirs };
+            let backends = if backends.is_empty() { vec![Backend::Directml, Backend::Webgpu] } else { backends };
+            anyhow::ensure!(!backends.contains(&Backend::Cpu), "the CPU backend needs no proof");
+            return prove_cmd(json, &ledger, &dirs, &backends, adapter, std::time::Duration::from_secs(timeout));
+        }
+        None => {}
+    }
+    if clear {
+        ledger.clear(true, clear_faults)?;
+        eprintln!("GPU lockout cleared{}", if clear_faults { ", faults forgotten" } else { "" });
+    }
+    let state = ledger.state()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&state)?);
+        return Ok(true);
+    }
+    println!("ledger: {}", state.path.display());
+    match &state.lockout {
+        Some(f) => println!("LOCKED: {f}\n  clear with `sabitori-cli gpu-safety --clear` once the GPU works again"),
+        None => println!("no lockout"),
+    }
+    for f in &state.faults {
+        println!("  fault: {f}");
+    }
+    for p in &state.pending {
+        println!("  first run in progress: {} on {} (process {}, since {})", p.file, p.backend, p.pid, utc(p.time));
+    }
+    println!("{} proof(s) recorded on this machine", state.proofs.len());
+    Ok(true)
+}
+
+/// One graph of `gpu-safety prove`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProveOutcome {
+    export: PathBuf,
+    graph: String,
+    backend: Backend,
+    /// `proven` (a proof from this adapter existed), `proved`, or `failed`.
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// `gpu-safety prove`: one `probe --prove` process per unproven graph; stops at the first lockout.
+fn prove_cmd(
+    json: bool,
+    ledger: &Ledger,
+    dirs: &[PathBuf],
+    backends: &[Backend],
+    adapter: u32,
+    timeout: std::time::Duration,
+) -> Result<bool> {
+    let rt = Runtime::beside_exe().context("starting ONNX Runtime")?;
+    let exe = std::env::current_exe().context("locating sabitori-cli")?;
+    let mut outcomes: Vec<ProveOutcome> = Vec::new();
+    let mut shipped = Vec::new();
+    let mut stopped = None;
+    'exports: for dir in dirs {
+        let proofs = Proofs::read(&dir.join(gpu_safety::PROOFS))?.proofs;
+        for &backend in backends {
+            let mut cfg = SessionConfig::new(backend);
+            cfg.adapter = adapter;
+            let device = rt.device(&cfg)?;
+            for g in gpu_safety::probe_graphs(dir, backend)? {
+                if let Some(f) = ledger.state()?.lockout {
+                    stopped = Some(f.to_string());
+                    break 'exports;
+                }
+                let path = dir.join(&g.file);
+                let sha = ledger.graph_hash(&path)?;
+                let mut outcome = ProveOutcome { export: dir.clone(), graph: g.file.clone(), backend, status: "proven", error: None };
+                if !ledger.proven_on(&proofs, &sha, backend, &device)? {
+                    if !json {
+                        eprintln!("proving {} on {backend}", path.display());
+                    }
+                    let mut argv: Vec<std::ffi::OsString> = vec![
+                        "--json".into(),
+                        "probe".into(),
+                        "--prove".into(),
+                        path.clone().into(),
+                        "--backend".into(),
+                        backend.id().into(),
+                    ];
+                    argv.extend(["--adapter".into(), adapter.to_string().into()]);
+                    for (n, v) in &g.dims {
+                        argv.extend(["--dim".into(), format!("{n}={v}").into()]);
+                    }
+                    if !g.dml_graph_fusion {
+                        argv.push("--no-fusion".into());
+                    }
+                    let error = probe_process(&exe, &argv, timeout)?;
+                    outcome.status = if error.is_none() { "proved" } else { "failed" };
+                    outcome.error = error;
+                }
+                if !json {
+                    eprintln!(
+                        "  {:<8} {:<7} {}{}",
+                        backend.label(),
+                        outcome.status,
+                        g.file,
+                        outcome.error.as_deref().map_or(String::new(), |e| format!(": {e}"))
+                    );
+                }
+                outcomes.push(outcome);
+            }
+        }
+        shipped.push((dir.clone(), gpu_safety::ship(ledger, dir, &ledger.local_proofs()?.proofs)?));
+    }
+    // A probe that died or was killed during its first run becomes the lockout here.
+    if stopped.is_none()
+        && let Some(f) = ledger.state()?.lockout
+    {
+        stopped = Some(f.to_string());
+    }
+    let ok = stopped.is_none() && outcomes.iter().all(|o| o.status != "failed");
+    if json {
+        let shipped: Vec<_> = shipped.iter().map(|(dir, added)| serde_json::json!({ "dir": dir, "added": added })).collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({ "results": outcomes, "shipped": shipped, "gpuFault": stopped.is_some(), "stopped": stopped })
+            )?
+        );
+    } else {
+        for (dir, added) in shipped.iter().filter(|(_, n)| *n > 0) {
+            eprintln!("{}: {added} new proof(s) in {}", dir.display(), gpu_safety::PROOFS);
+        }
+        if let Some(s) = &stopped {
+            eprintln!("STOPPED, GPU work is locked: {s}\n  clear with `sabitori-cli gpu-safety --clear` once the GPU works again");
+        }
+    }
+    Ok(ok)
+}
+
+/// Runs `sabitori-cli <argv>` (a JSON probe of one graph on one backend) and returns its error,
+/// `None` when the graph ran with finite outputs. Past `timeout` the process is killed.
+fn probe_process(exe: &std::path::Path, argv: &[std::ffi::OsString], timeout: std::time::Duration) -> Result<Option<String>> {
+    use std::{io::Read, process::Stdio};
+    let mut child = std::process::Command::new(exe).args(argv).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+    let mut stdout = child.stdout.take().context("probe stdout")?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        stdout.read_to_string(&mut s).map(|_| s)
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let out = reader.join().map_err(|_| anyhow!("probe output reader panicked"))??;
+    let Some(status) = status else { return Ok(Some(format!("killed after {} s", timeout.as_secs()))) };
+    let report: serde_json::Value = match serde_json::from_str(&out) {
+        Ok(v) => v,
+        Err(_) => return Ok(Some(format!("probe exited with {status} without a report"))),
+    };
+    let result = &report["results"][0];
+    Ok(if let Some(e) = report["error"].as_str().or(result["error"].as_str()) {
+        Some(e.to_owned())
+    } else if result["outputsFinite"].as_bool() == Some(true) {
+        None
+    } else {
+        Some("non-finite output".to_owned())
+    })
+}
+
+fn report_shipped(json: bool, shipped: &[(PathBuf, usize)]) -> Result<()> {
+    if json {
+        let list: Vec<_> = shipped.iter().map(|(dir, added)| serde_json::json!({ "dir": dir, "added": added })).collect();
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "exports": list }))?);
+    } else if shipped.iter().all(|(_, n)| *n == 0) {
+        eprintln!("no new proofs for these exports");
+    } else {
+        for (dir, added) in shipped.iter().filter(|(_, n)| *n > 0) {
+            eprintln!("{}: {added} new proof(s) in {}", dir.display(), gpu_safety::PROOFS);
+        }
+    }
+    Ok(())
 }
 
 fn update_cmd(json: bool, check_only: bool) -> Result<bool> {
@@ -434,7 +748,15 @@ fn backends(json: bool) -> Result<bool> {
 #[serde(untagged)]
 enum ProbeOutcome {
     Ok(ProbeReport),
-    Failed { backend: Backend, error: String },
+    #[serde(rename_all = "camelCase")]
+    Failed {
+        backend: Backend,
+        error: String,
+        /// A lost GPU device or a lockout ([`gpu_safety::is_gpu_fault`]): no further GPU work.
+        gpu_fault: bool,
+        /// No proof admits the graph on this backend (probe with --prove).
+        unproven: bool,
+    },
 }
 
 /// Probes `model` on each backend, with `session`'s other settings.
@@ -452,7 +774,12 @@ fn probe_cmd(json: bool, model: &std::path::Path, backends: &[Backend], session:
         }
         outcomes.push(match probe(&rt, model, &cfg, io) {
             Ok(r) => ProbeOutcome::Ok(r),
-            Err(e) => ProbeOutcome::Failed { backend, error: format!("{e:#}") },
+            Err(e) => ProbeOutcome::Failed {
+                backend,
+                error: format!("{e:#}"),
+                gpu_fault: gpu_safety::is_gpu_fault(&e),
+                unproven: gpu_safety::is_unproven(&e),
+            },
         });
     }
     let all_ok = outcomes.iter().all(|o| matches!(o, ProbeOutcome::Ok(r) if r.outputs_finite));
@@ -472,8 +799,11 @@ fn probe_cmd(json: bool, model: &std::path::Path, backends: &[Backend], session:
                     r.run_ms_min,
                     if r.outputs_finite { "" } else { "  NON-FINITE OUTPUT" }
                 );
+                if let Some(a) = &r.advisory {
+                    println!("         note: {a}");
+                }
             }
-            ProbeOutcome::Failed { backend, error } => println!("{:<8} FAIL {error}", backend.label()),
+            ProbeOutcome::Failed { backend, error, .. } => println!("{:<8} FAIL {error}", backend.label()),
         }
     }
     if let Some(ProbeOutcome::Ok(r)) = outcomes.iter().find(|o| matches!(o, ProbeOutcome::Ok(_))) {

@@ -63,14 +63,14 @@ def export_dir_name(stem, suffix):
     return f"{safe}-{suffix}"
 
 
-def existing_export(out_dir, force, name, fmt):
-    """The job result when `out_dir` already holds an export in manifest format `fmt` and `force` is off, else None
-    (an older format is stale and converts again)."""
+def existing_export(out_dir, force, name, formats):
+    """The job result when `out_dir` already holds an export in one of the manifest `formats` and `force` is off,
+    else None (an older format is stale and converts again)."""
     path = os.path.join(out_dir, "manifest.json")
     if force or not os.path.isfile(path):
         return None
     with open(path, encoding="utf-8") as f:
-        if json.load(f).get("format") != fmt:
+        if json.load(f).get("format") not in formats:
             return None
     log(f"{name}: {out_dir} exists, skipped (--force to redo)")
     return {"model": name, "skipped": out_dir}

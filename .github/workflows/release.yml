@@ -1,12 +1,28 @@
 name: Release
 
-# Runs only on version tags (v0.1.0, ...) and by hand. The checks and the Windows portable build run side by side;
+# Runs on version tags (v0.1.0, ...) and by hand. The checks and the Windows portable build run side by side;
 # on a tag, the release is published once both pass. A manual run stops at the workflow artifact. Clippy runs
 # locally before every commit (AGENTS.md), not here: it doubles the check job for no release-relevant signal.
+#
+# Build caches: GitHub only lets a run restore caches saved on its own ref or on the default branch, so a
+# cache saved by a tag run is never seen by the next tag, and every release used to build from scratch
+# (~15 min of `cargo test`, ~8 min of `package.ps1`). The same jobs therefore also run on main, when the
+# dependencies or this workflow change and once a week (new stable Rust; caches unused for 7 days are
+# evicted), to keep a cache there that tag runs restore. Only those runs save it; tag runs only restore.
 on:
   push:
     tags:
       - "v*"
+    branches:
+      - main
+    # Paths apply to main only; tag pushes always run.
+    paths:
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - .cargo/**
+      - .github/workflows/release.yml
+  schedule:
+    - cron: "17 3 * * 1"
   workflow_dispatch:
 
 concurrency:
@@ -17,6 +33,9 @@ permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
+  # The release itself (signed update.json, workflow artifact): tags and manual runs. Pushes to main and the
+  # weekly run only build, to keep the caches warm.
+  RELEASE_RUN: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
 
 jobs:
   check:
@@ -24,6 +43,10 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
+    env:
+      # No debug info in the test build: tests only need pass/fail, and line tables for ~300 dependencies
+      # make every test executable slow to link on MSVC and double the cache.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -46,6 +69,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: release-check
+          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Runtime libraries (pinned, hash-checked)
         shell: pwsh
@@ -74,6 +98,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: release-dist
+          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       # package.ps1 loads the toolchain through env.ps1, which looks for .cargo\bin under SABITORI_RUST_DIR.
       - name: Point the repo scripts at the runner's Rust
@@ -90,12 +115,13 @@ jobs:
       - name: Portable zip (app + CLI, dist profile)
         shell: pwsh
         env:
-          SABITORI_UPDATE_KEY: ${{ secrets.SABITORI_UPDATE_KEY }}
+          SABITORI_UPDATE_KEY: ${{ env.RELEASE_RUN == 'true' && secrets.SABITORI_UPDATE_KEY || '' }}
         run: ./package.ps1
 
       # Assets: the zip, the two executables (in-app updates fetch them alone; other files come from
       # the zip) and the release's update.json(.sig), which names them.
       - name: Release assets and checksums
+        if: env.RELEASE_RUN == 'true'
         shell: pwsh
         run: |
           if ("${{ github.ref }}".StartsWith("refs/tags/") -and -not (Test-Path release/update.json.sig)) {
@@ -115,6 +141,7 @@ jobs:
           Get-Content release/checksums.txt
 
       - uses: actions/upload-artifact@v4
+        if: env.RELEASE_RUN == 'true'
         with:
           name: sabitori-windows
           path: release/assets/*

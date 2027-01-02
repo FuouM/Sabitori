@@ -10,6 +10,7 @@
 //! freely: the result does not change.
 
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     sync::mpsc::{channel, sync_channel},
     thread,
@@ -18,6 +19,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use ort::session::{RunOptions, Session};
+use realfft::num_complex::Complex32;
 use serde::{Deserialize, Serialize};
 use yojin::{
     guard::MemoryGuard,
@@ -29,7 +31,8 @@ use crate::{
     audio::{MODEL_RATE, Stereo},
     separate::profile,
     stages::{self, Candidate, Part, Runner, Stage, StageMemory, StageRows, Tensors},
-    stft::{Pad, Stft, StftWork, Window},
+    stft::{Edges, Pad, Stft, StftWork, Window},
+    subband::{Analytic, AnalyticWork, ManifestSubband},
 };
 
 /// File the converters (`tools/convert*.py`) write next to each exported graph.
@@ -38,12 +41,25 @@ pub const MANIFEST: &str = "manifest.json";
 /// UVR's default "Overlap" for MDX23C/Roformer models.
 pub const DEFAULT_OVERLAP: usize = 2;
 
-/// [`Manifest::format`] this build reads; older exports list as stale.
-pub const FORMAT: u32 = 3;
+/// [`Manifest::format`]s this build reads; older exports list as stale. Format 4
+/// marks an export that needs fields format-3 readers (0.1.1) would ignore and
+/// then run wrong: the `msst` block, [`ManifestStage::directml_unfused`] (the GPU
+/// hangs without it), [`ManifestStage::webgpu_pool_factor`] (the WebGPU bound
+/// falls short without it), [`Manifest::stages_pool_factor`] (the DirectML
+/// bound falls short), [`Manifest::normalize`], [`Manifest::subband`], the
+/// Demucs hybrids' and DeFormer's [`Manifest::chunking`], `waveInput` and `waveOutput`, and the
+/// STFT's `center`, `padLeft`, `dropNyquist`, `layout` and `hannInterior` window
+/// (wrong audio). Exports that need none stay format 3.
+pub const FORMATS: std::ops::RangeInclusive<u32> = 3..=4;
 
 /// `dir`'s `manifest.json` as JSON, once its `format` (and `family`, when given) match: an export of
 /// another family or an older format fails here with a message naming what to re-run.
-pub(crate) fn manifest_json(dir: &Path, family: Option<&str>, format: u32, redo: &str) -> Result<(PathBuf, serde_json::Value)> {
+pub(crate) fn manifest_json(
+    dir: &Path,
+    family: Option<&str>,
+    formats: std::ops::RangeInclusive<u32>,
+    redo: &str,
+) -> Result<(PathBuf, serde_json::Value)> {
     let path = dir.join(MANIFEST);
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let v: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -52,7 +68,11 @@ pub(crate) fn manifest_json(dir: &Path, family: Option<&str>, format: u32, redo:
         ensure!(have == Some(family), "{}: not a {family} export (family {have:?})", path.display());
     }
     let have = v.get("format").and_then(serde_json::Value::as_u64);
-    ensure!(have == Some(u64::from(format)), "{}: manifest format {have:?} (expected {format}); {redo}", path.display());
+    ensure!(
+        have.is_some_and(|f| formats.contains(&(f as u32))),
+        "{}: manifest format {have:?} (this build reads {formats:?}); {redo}",
+        path.display()
+    );
     Ok((path, v))
 }
 
@@ -81,11 +101,64 @@ pub struct Manifest {
     pub chunk: usize,
     pub pad_right: usize,
     pub dim_t: usize,
+    /// With [`subband`](Self::subband): the STFT the graph runs on each subband.
     pub stft: ManifestStft,
+    /// SubRoformer's waveform-subband frontend: the input is each chunk's
+    /// analytic signal in polyphase layout and the output the stems' waveforms
+    /// (no STFT on the host; `stft` describes the graph's own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subband: Option<ManifestSubband>,
     /// Graph output order.
     pub stems: Vec<String>,
     pub instruments: Vec<String>,
     pub target_instrument: Option<String>,
+    /// MSST `inference.normalize: true`: the model runs on the whole track
+    /// normalised by its mono mix's mean and standard deviation, and its
+    /// outputs are scaled back ([`MdxcModel::demix`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub normalize: bool,
+    /// MSST's demix mode (`utils/model_utils.py` `demix`): absent the generic
+    /// one, `"demucs"` for its `htdemucs` models; `"deformer"` for DeFormer
+    /// ([`ChunkMode`]).
+    #[serde(default, skip_serializing_if = "ChunkMode::is_generic")]
+    pub chunking: ChunkMode,
+    /// Demucs hybrids (with the STFT `layout` `"demucs"`): the chunk's waveform
+    /// `[1, 2, chunk]` the graph also reads (its time branch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_input: Option<String>,
+    /// Demucs hybrids: the stems' waveforms `[1, N, 2, chunk]` the last stage
+    /// also writes, added to the iSTFT of [`output`](Self::output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_output: Option<String>,
+    /// A measured DirectML/CPU pool factor for the [`stages`](Self::stages)
+    /// candidate (each [`ManifestPlan`] keeps its own `poolFactor`), when the
+    /// planner's 3x is too low (Demucs DrumSep: 4.9x measured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stages_pool_factor: Option<u64>,
+}
+
+/// MSST `demix`'s mode switch (`model_type == 'htdemucs'`), and DeFormer's own overlap-add.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChunkMode {
+    /// Chunks every `chunk / overlap` with linear fades over `chunk / 10`,
+    /// the track reflect-padded by `chunk - step` on both sides, short chunks
+    /// reflect-padded when longer than half a chunk (else zeros).
+    #[default]
+    Generic,
+    /// Chunks every `chunk / overlap` summed with weight 1 (no fades, no
+    /// border padding), short chunks zero-padded.
+    Demucs,
+    /// DeFormer's `Separator`: chunks every `chunk / overlap`, the last one
+    /// flush with the end, weighted by a periodic Hann window of at least
+    /// 0.01; no border padding, a track under one chunk zero-padded.
+    Deformer,
+}
+
+impl ChunkMode {
+    fn is_generic(&self) -> bool {
+        *self == Self::Generic
+    }
 }
 
 /// One of [`Manifest::plans`].
@@ -129,6 +202,12 @@ pub struct ManifestStage {
     /// `memory` and `weights` apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onnx_directml: Option<String>,
+    /// `true`: DirectML runs this stage's graph with graph fusion off, in any
+    /// plan. Fused, the frequency transformers of PolarFormer and BS-Mamba2
+    /// (row axis 1, ending in a Transpose back to it) hang the GPU (device
+    /// removed, DXGI_ERROR_DEVICE_HUNG); unfused they run in milliseconds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directml_unfused: bool,
     /// Tensor names: the manifest `input` or an earlier stage's output.
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
@@ -145,6 +224,11 @@ pub struct ManifestStage {
     pub webgpu_memory: Option<StageMemory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webgpu_weights: Option<u64>,
+    /// A measured WebGPU pool factor for this stage's run, replacing the
+    /// planner's 3.5x for it ([`stages::Part::webgpu_pool_factor`]; HTDemucs'
+    /// convolution stages hold up to 5.7x their live peak).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webgpu_pool_factor: Option<u64>,
 }
 
 impl ManifestStage {
@@ -163,7 +247,8 @@ impl ManifestStage {
 pub struct ManifestStft {
     pub n_fft: usize,
     pub hop: usize,
-    /// `"hann"` or `"rect"`.
+    /// `"hann"` (periodic), `"rect"` or `"hannInterior"` (MATLAB's
+    /// `hanning(n)`: `0.5 * (1 - cos(2π (k + 1) / (n + 1)))`, SC-Former).
     pub window: String,
     /// Forward scaled down, inverse scaled up by the [`normalization`](Self::normalization) factor.
     pub normalized: bool,
@@ -177,6 +262,51 @@ pub struct ManifestStft {
     /// `normalized=True`: `sqrt(sum w^2)`, Bandit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normalization: Option<String>,
+    /// `false`: `torch.stft(center=False)` frames after [`pad_left`](Self::pad_left)
+    /// zeros (`padMode` absent or `"constant"`); the iSTFT crops from there.
+    /// Absent: `true` (centred frames).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center: Option<bool>,
+    /// Zeros before the chunk with `center: false` (SC-Former: `nFft - hop`).
+    /// Absent: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_left: Option<usize>,
+    /// `true`: the graph's spectrogram has `nFft / 2` bins, the Nyquist bin
+    /// dropped (the iSTFT reads it as zero). Absent: `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_nyquist: Option<bool>,
+    /// `"demucs"`: demucs `_spec` / `_ispec` (hop `nFft / 4`, centred
+    /// reflect frames, no Nyquist): the chunk of `L` samples reflect-padded by
+    /// `3 hop / 2` on the left and `3 hop / 2 + hop ceil(L / hop) - L` on the
+    /// right, of whose `ceil(L / hop) + 4` frames the graph takes all but the
+    /// first and last two; the inverse puts zero frames back there, inverts
+    /// all of them (`length` = the padded length) and crops the padding.
+    /// Absent: the frames above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+}
+
+/// Manifest STFT `layout` `"demucs"`: demucs' padding around one chunk.
+#[derive(Debug, Clone, Copy)]
+struct DemucsLayout {
+    /// Reflect padding on each side: `hop / 2 * 3`.
+    pad: usize,
+    /// Extra reflect padding on the right up to a multiple of the hop.
+    extra: usize,
+    /// Frames the graph sees: `ceil(chunk / hop)`.
+    frames: usize,
+}
+
+impl DemucsLayout {
+    fn new(hop: usize, chunk: usize) -> Self {
+        let frames = chunk.div_ceil(hop);
+        Self { pad: hop / 2 * 3, extra: frames * hop - chunk, frames }
+    }
+
+    /// The padded chunk's length: `hop * frames + 2 * pad`.
+    fn padded(self, chunk: usize) -> usize {
+        chunk + 2 * self.pad + self.extra
+    }
 }
 
 impl ManifestStft {
@@ -186,14 +316,38 @@ impl ManifestStft {
         let window = match self.window.as_str() {
             "hann" => Window::Hann,
             "rect" => Window::Rect,
+            "hannInterior" => Window::HannInterior,
             w => bail!("unknown STFT window {w:?}"),
         };
-        let pad = match self.pad_mode.as_deref() {
-            None | Some("reflect") => Pad::Reflect,
-            Some("constant") => Pad::Zeros,
-            Some(p) => bail!("unknown STFT pad mode {p:?}"),
+        match self.layout.as_deref() {
+            None => {}
+            Some("demucs") => ensure!(
+                self.hop * 4 == self.n_fft
+                    && window == Window::Hann
+                    && self.center.is_none()
+                    && self.pad_left.is_none()
+                    && matches!(self.pad_mode.as_deref(), None | Some("reflect"))
+                    && self.drop_nyquist == Some(true),
+                "STFT layout demucs: hop nFft / 4, Hann window, centred reflect frames, no Nyquist"
+            ),
+            Some(l) => bail!("unknown STFT layout {l:?}"),
+        }
+        let edges = if self.center.unwrap_or(true) {
+            ensure!(self.pad_left.is_none(), "STFT padLeft needs center: false");
+            Edges::Centered(match self.pad_mode.as_deref() {
+                None | Some("reflect") => Pad::Reflect,
+                Some("constant") => Pad::Zeros,
+                Some(p) => bail!("unknown STFT pad mode {p:?}"),
+            })
+        } else {
+            ensure!(
+                matches!(self.pad_mode.as_deref(), None | Some("constant")),
+                "uncentred STFT frames pad with zeros, not {:?}",
+                self.pad_mode
+            );
+            Edges::Explicit { left: self.pad_left.unwrap_or(0) }
         };
-        let stft = Stft::with_window(self.n_fft, self.hop, pad, window);
+        let stft = Stft::with_layout(self.n_fft, self.hop, edges, window, !self.drop_nyquist.unwrap_or(false));
         let norm = match (self.normalized, self.normalization.as_deref()) {
             (false, _) => 1.0,
             (true, None | Some("frameLength")) => (self.n_fft as f32).sqrt(),
@@ -206,24 +360,37 @@ impl ManifestStft {
 
 impl Manifest {
     pub fn read(dir: &Path) -> Result<Self> {
-        let (path, v) = manifest_json(dir, None, FORMAT, "re-export it (tools/convert.py, tools/convert_apollo.py) or download it again")?;
+        let (path, v) = manifest_json(dir, None, FORMATS, "re-export it (tools/convert.py, tools/convert_apollo.py) or download it again")?;
         let m: Manifest = serde_json::from_value(v).with_context(|| format!("parsing {}", path.display()))?;
-        ensure!(m.sample_rate == MODEL_RATE, "{}: sample rate {} (expected {MODEL_RATE})", path.display(), m.sample_rate);
+        // The mix is resampled to the model's rate before the demix (`separate`).
+        ensure!(
+            m.sample_rate == MODEL_RATE || m.subband.is_some(),
+            "{}: sample rate {} (expected {MODEL_RATE})",
+            path.display(),
+            m.sample_rate
+        );
         ensure!(!m.stems.is_empty(), "{}: no stems", path.display());
+        let demucs = m.stft.layout.as_deref() == Some("demucs");
+        ensure!(
+            demucs == m.wave_input.is_some() && demucs == m.wave_output.is_some(),
+            "{}: the STFT layout demucs and waveInput/waveOutput come together",
+            path.display()
+        );
         for (what, stages) in std::iter::once(("stage", &m.stages)).chain(m.plans.iter().map(|p| ("plan stage", &p.stages))) {
-            let mut known = vec![m.input.as_str()];
+            let mut known: Vec<&str> = std::iter::once(m.input.as_str()).chain(m.wave_input.as_deref()).collect();
             for (i, s) in stages.iter().enumerate() {
                 for name in &s.inputs {
                     ensure!(known.contains(&name.as_str()), "{}: {what} {i} reads {name:?} before any stage writes it", path.display());
                 }
                 known.extend(s.outputs.iter().map(String::as_str));
             }
-            ensure!(
-                stages.last().is_some_and(|s| s.outputs.contains(&m.output)),
-                "{}: the last {what} does not write {:?}",
-                path.display(),
-                m.output
-            );
+            for out in std::iter::once(&m.output).chain(&m.wave_output) {
+                ensure!(
+                    stages.last().is_some_and(|s| s.outputs.contains(out)),
+                    "{}: the last {what} does not write {out:?}",
+                    path.display()
+                );
+            }
         }
         Ok(m)
     }
@@ -253,13 +420,18 @@ impl Plan {
                 let p = &m.plans[k];
                 Candidate {
                     parts: parts(&p.stages, backend),
-                    dml_fused: p.dml_graph_fusion,
+                    dml_fused: p.dml_graph_fusion && fused(&p.stages),
                     pool_factor: p.pool_factor,
                     cache_slices: true,
                 }
             })
             .collect();
-        candidates.push(Candidate { parts: parts(&m.stages, backend), dml_fused: true, pool_factor: None, cache_slices: true });
+        candidates.push(Candidate {
+            parts: parts(&m.stages, backend),
+            dml_fused: fused(&m.stages),
+            pool_factor: m.stages_pool_factor,
+            cache_slices: true,
+        });
         let fit = stages::fit(&candidates, backend, budget)?;
         Ok(Self { coarse: coarse.get(fit.candidate).copied(), rows: fit.rows, estimate: fit.estimate })
     }
@@ -273,13 +445,19 @@ impl Plan {
     }
 }
 
+/// No stage of `stages` runs unfused on DirectML (an unfused one sets the
+/// planner's unfused pool factor for its plan).
+fn fused(stages: &[ManifestStage]) -> bool {
+    !stages.iter().any(|s| s.directml_unfused)
+}
+
 /// The planner's view of `stages` on `backend`.
 fn parts(stages: &[ManifestStage], backend: Backend) -> Vec<Part<'_>> {
     stages
         .iter()
         .map(|s| {
             let (_, memory, weights) = s.for_backend(backend);
-            Part { graph: &s.onnx, rows: s.rows.as_ref().map(|r| r.size), memory, weights }
+            Part { graph: &s.onnx, rows: s.rows.as_ref().map(|r| r.size), memory, weights, webgpu_pool_factor: s.webgpu_pool_factor }
         })
         .collect()
 }
@@ -293,9 +471,7 @@ pub struct MdxcModel {
     pub plan: Plan,
     pub manifest: Manifest,
     pub dir: PathBuf,
-    stft: Stft,
-    /// What the forward STFT divides by and the iSTFT multiplies by.
-    norm: f32,
+    frontend: Frontend,
     /// Time the last [`demix`](Self::demix) spent inside the model, seconds.
     pub inference_seconds: f64,
 }
@@ -307,17 +483,39 @@ impl MdxcModel {
     pub fn load(rt: &Runtime, dir: &Path, cfg: &SessionConfig, guard: &MemoryGuard, budget: u64) -> Result<Self> {
         let manifest = Manifest::read(dir)?;
         let plan = Plan::fit(&manifest, cfg.backend, budget).with_context(|| DoesNotFit(dir.to_owned()))?;
-        let (stft, norm) = manifest.stft.transform().with_context(|| dir.display().to_string())?;
-        let frames = stft.frames(manifest.chunk + manifest.pad_right);
-        ensure!(frames == manifest.dim_t, "{}: chunk gives {frames} frames, graph takes {}", dir.display(), manifest.dim_t);
-        // The iSTFT's `length` (the chunk) may reach half a frame past the last frame centre (Bandit: 264600 > 512 * 516).
-        ensure!(
-            manifest.chunk <= stft.hop * (frames - 1) + stft.n_fft / 2,
-            "{}: chunk {} is longer than its {frames} frames cover",
-            dir.display(),
-            manifest.chunk
-        );
-        let (bins, t, n) = (stft.bins() as i64, manifest.dim_t as i64, manifest.stems.len() as i64);
+        let frontend = match &manifest.subband {
+            Some(sb) => {
+                Frontend::Subband(Analytic::new(sb, manifest.chunk, manifest.stems.len()).with_context(|| dir.display().to_string())?)
+            }
+            None => {
+                let (stft, norm) = manifest.stft.transform().with_context(|| dir.display().to_string())?;
+                if manifest.wave_input.is_some() {
+                    // STFT layout demucs (Manifest::read): the padded chunk's frames but the first and last two.
+                    let d = DemucsLayout::new(stft.hop, manifest.chunk);
+                    ensure!(
+                        d.frames == manifest.dim_t && manifest.pad_right == 0,
+                        "{}: demucs chunk {} gives {} frames, graph takes {} (padRight {})",
+                        dir.display(),
+                        manifest.chunk,
+                        d.frames,
+                        manifest.dim_t,
+                        manifest.pad_right
+                    );
+                } else {
+                    let frames = stft.frames(manifest.chunk + manifest.pad_right);
+                    ensure!(frames == manifest.dim_t, "{}: chunk gives {frames} frames, graph takes {}", dir.display(), manifest.dim_t);
+                    // The iSTFT's `length` (the chunk) may reach half a frame past the last frame centre (Bandit: 264600 > 512 * 516).
+                    ensure!(
+                        manifest.chunk <= stft.inverse_len_max(frames),
+                        "{}: chunk {} is longer than its {frames} frames cover",
+                        dir.display(),
+                        manifest.chunk
+                    );
+                }
+                Frontend::Stft { stft, norm }
+            }
+        };
+        let (input_dims, output_dims) = frontend.dims(&manifest);
         let shape_of = |outlets: &[ort::value::Outlet], name: &str| -> Result<Vec<i64>> {
             let o = outlets.iter().find(|o| o.name() == name).with_context(|| format!("graph has no tensor {name:?}"))?;
             Ok(o.dtype().tensor_shape().context("not a tensor")?.iter().copied().collect())
@@ -336,6 +534,7 @@ impl MdxcModel {
                 slices: s.rows.clone().zip(*rows),
                 // Static slice height: GPU EPs get fixed shapes.
                 dims: rows.iter().map(|&r| ("rows".to_owned(), r as i64)).collect(),
+                dml_graph_fusion: !s.directml_unfused,
             })
             .collect();
         // The spectrogram in and the stems out, with a sliced stage's row axis
@@ -352,22 +551,32 @@ impl MdxcModel {
             };
             if stage.inputs.contains(&manifest.input) {
                 let input = shape_of(session.inputs(), &manifest.input)?;
-                let want = expect(&manifest.input, vec![1, 2, bins, t, 2]);
+                let want = expect(&manifest.input, input_dims.clone());
                 ensure!(input == want, "{graph}: input shape {input:?}, expected {want:?}");
             }
             if stage.outputs.contains(&manifest.output) {
                 let output = shape_of(session.outputs(), &manifest.output)?;
-                let want = expect(&manifest.output, vec![1, n, 2, bins, t, 2]);
+                let want = expect(&manifest.output, output_dims.clone());
                 ensure!(output == want, "{graph}: output shape {output:?}, expected {want:?}");
+            }
+            let (chunk, n) = (manifest.chunk as i64, manifest.stems.len() as i64);
+            if let Some(name) = manifest.wave_input.as_ref().filter(|w| stage.inputs.contains(w)) {
+                let input = shape_of(session.inputs(), name)?;
+                ensure!(input == [1, 2, chunk], "{graph}: waveform input shape {input:?}, expected [1, 2, {chunk}]");
+            }
+            if let Some(name) = manifest.wave_output.as_ref().filter(|w| stage.outputs.contains(w)) {
+                let output = shape_of(session.outputs(), name)?;
+                ensure!(output == [1, n, 2, chunk], "{graph}: waveform output shape {output:?}, expected [1, {n}, 2, {chunk}]");
             }
             Ok(())
         };
-        let runner = Runner::load(rt, dir, &stage_cfg, guard, "MDX-C", stages, &[manifest.output.as_str()], check)?;
-        Ok(Self { runner, plan, manifest, dir: dir.to_owned(), stft, norm, inference_seconds: 0.0 })
+        let keep: Vec<&str> = std::iter::once(manifest.output.as_str()).chain(manifest.wave_output.as_deref()).collect();
+        let runner = Runner::load(rt, dir, &stage_cfg, guard, "MDX-C", stages, &keep, check)?;
+        Ok(Self { runner, plan, manifest, dir: dir.to_owned(), frontend, inference_seconds: 0.0 })
     }
 
     fn chunking(&self, overlap: usize) -> Chunking {
-        Chunking { chunk: self.manifest.chunk, overlap, batch: 1 }
+        Chunking { chunk: self.manifest.chunk, overlap, batch: 1, mode: self.manifest.chunking }
     }
 
     /// Model runs (progress steps) [`demix`](Self::demix) makes for `len` samples.
@@ -392,18 +601,29 @@ impl MdxcModel {
         run: &'a RunOptions,
         inference: &'a mut f64,
     ) -> impl FnMut(&[f32], usize, &mut [f32]) -> Result<()> + 'a {
-        let Self { runner, manifest: m, stft, norm, .. } = self;
-        let t = Transform::new(stft, *norm, m);
-        let spec_dims = t.spec_dims();
+        let Self { runner, manifest: m, frontend, .. } = self;
+        let t = frontend.pass(m);
+        let spec_dims = t.input_dims();
+        let wave_dims = [1, 2, m.chunk as i64];
         let mut w = t.work();
         let mut spec = Vec::new();
+        let mut joined = Vec::new();
         let mut tensors = Tensors::default();
         move |x, n, out| {
             ensure!(n == 1, "MDX-C graphs take one chunk per run, got {n}");
             t.forward(x, n, &mut w, &mut spec);
             let started = Instant::now();
-            runner.run(&[(m.input.as_str(), &spec_dims, &spec)], &mut tensors, run)?;
+            runner.run(&feeds(m, &spec_dims, &wave_dims, &spec), &mut tensors, run)?;
             let y = tensors.get(&m.output).context("MDX-C output missing")?;
+            let y = match &m.wave_output {
+                None => y,
+                Some(name) => {
+                    joined.clear();
+                    joined.extend_from_slice(y);
+                    joined.extend_from_slice(tensors.get(name).context("MDX-C waveform output missing")?);
+                    &joined
+                }
+            };
             *inference += started.elapsed().as_secs_f64();
             t.inverse(y, n, &mut w, out);
             Ok(())
@@ -424,32 +644,167 @@ impl MdxcModel {
     ) -> Result<Vec<(String, Stereo)>> {
         let chunking = self.chunking(overlap);
         let stems = self.manifest.stems.clone();
+        // MSST inference.py: normalise the mix, demix, scale every output back (before any mix-minus stem,
+        // which the caller takes from the original mix)
+        let normalization = self.manifest.normalize.then(|| Normalization::of(mix));
+        let normalized = normalization.map(|n| n.normalize(mix));
         let mut inference = 0.0;
         let result = {
-            let Self { runner, manifest: m, stft, norm, .. } = self;
-            let t = Transform::new(stft, *norm, m);
-            let spec_dims = t.spec_dims();
+            let Self { runner, manifest: m, frontend, .. } = self;
+            let t = frontend.pass(m);
+            let spec_dims = t.input_dims();
+            let wave_dims = [1, 2, m.chunk as i64];
             let mut tensors = Tensors::default();
-            demix(mix, chunking, stems.len(), &t, &mut |spec, n, back| {
+            demix(normalized.as_ref().unwrap_or(mix), chunking, stems.len(), &t, &mut |spec, n, back| {
                 ensure!(n == 1, "MDX-C graphs take one chunk per run, got {n}");
                 for buf in back.drain(..) {
                     tensors.give(buf);
                 }
                 let started = Instant::now();
-                runner.run(&[(m.input.as_str(), &spec_dims, spec)], &mut tensors, run)?;
-                let y = tensors.take(&m.output).context("MDX-C output missing")?;
+                runner.run(&feeds(m, &spec_dims, &wave_dims, spec), &mut tensors, run)?;
+                let mut y = tensors.take(&m.output).context("MDX-C output missing")?;
+                if let Some(name) = &m.wave_output {
+                    // [spectrograms | waveforms], as Transform::inverse reads them
+                    let wave = tensors.take(name).context("MDX-C waveform output missing")?;
+                    y.extend_from_slice(&wave);
+                    tensors.give(wave);
+                }
                 inference += started.elapsed().as_secs_f64();
                 progress()?;
                 Ok(y)
             })
         };
         self.inference_seconds = inference;
-        Ok(stems.into_iter().zip(result?).collect())
+        let mut result = result?;
+        if let Some(n) = normalization {
+            result.iter_mut().for_each(|s| n.denormalize(s));
+        }
+        Ok(stems.into_iter().zip(result).collect())
+    }
+}
+
+/// The graph's feeds for one chunk's input: the spectrogram (or subband
+/// signal), then with [`Manifest::wave_input`] the chunk's waveform, which
+/// [`Transform::forward`] appends.
+fn feeds<'a>(m: &'a Manifest, spec_dims: &'a [i64], wave_dims: &'a [i64], input: &'a [f32]) -> Vec<(&'a str, &'a [i64], &'a [f32])> {
+    let len = spec_dims.iter().product::<i64>() as usize;
+    let (spec, wave) = input.split_at(len);
+    std::iter::once((m.input.as_str(), spec_dims, spec)).chain(m.wave_input.as_deref().map(|name| (name, wave_dims, wave))).collect()
+}
+
+/// MSST `utils/audio_utils.py` `normalize_audio` / `denormalize_audio`: the
+/// mean and population standard deviation of the whole track's mono mix
+/// (`(l + r) / 2`), applied to every channel. Sums run in f64; the per-sample
+/// arithmetic is MSST's float32.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Normalization {
+    mean: f32,
+    std: f32,
+}
+
+impl Normalization {
+    fn of(mix: &Stereo) -> Self {
+        let n = mix.len() as f64;
+        let mono = || mix.l.iter().zip(&mix.r).map(|(&l, &r)| f64::from((l + r) / 2.0));
+        let mean = mono().sum::<f64>() / n;
+        let var = mono().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n;
+        Self { mean: mean as f32, std: var.sqrt() as f32 }
+    }
+
+    /// `(audio - mean) / std`.
+    fn normalize(self, mix: &Stereo) -> Stereo {
+        let f = |c: &[f32]| c.iter().map(|&x| (x - self.mean) / self.std).collect();
+        Stereo { l: f(&mix.l), r: f(&mix.r) }
+    }
+
+    /// `audio * std + mean`.
+    fn denormalize(self, audio: &mut Stereo) {
+        for c in audio.channels_mut() {
+            c.iter_mut().for_each(|x| *x = *x * self.std + self.mean);
+        }
+    }
+}
+
+/// What runs on the host around the graph.
+enum Frontend {
+    /// The STFT in, the iSTFT out; `norm`: what the forward divides by and the inverse multiplies by.
+    Stft { stft: Stft, norm: f32 },
+    /// Manifest `subband`: the analytic signal's phases in, the stems' waveforms out.
+    Subband(Analytic),
+}
+
+impl Frontend {
+    fn pass<'a>(&'a self, m: &Manifest) -> Pass<'a> {
+        match self {
+            Self::Stft { stft, norm } => Pass::Stft(Transform::new(stft, *norm, m)),
+            Self::Subband(a) => Pass::Subband(a),
+        }
+    }
+
+    /// The graph's input and output shapes for one chunk.
+    fn dims(&self, m: &Manifest) -> (Vec<i64>, Vec<i64>) {
+        match self {
+            Self::Stft { stft, .. } => {
+                let (bins, t, n) = (stft.bins() as i64, m.dim_t as i64, m.stems.len() as i64);
+                (vec![1, 2, bins, t, 2], vec![1, n, 2, bins, t, 2])
+            }
+            Self::Subband(a) => (a.input_dims().to_vec(), a.output_dims().to_vec()),
+        }
+    }
+}
+
+/// A [`Frontend`] as the [`ChunkPass`] of one demix.
+enum Pass<'a> {
+    Stft(Transform<'a>),
+    Subband(&'a Analytic),
+}
+
+enum PassWork {
+    Stft(TransformWork),
+    Subband(AnalyticWork),
+}
+
+impl Pass<'_> {
+    fn input_dims(&self) -> Vec<i64> {
+        match self {
+            Self::Stft(t) => t.spec_dims().to_vec(),
+            Self::Subband(a) => a.input_dims().to_vec(),
+        }
+    }
+}
+
+impl ChunkPass for Pass<'_> {
+    type Work = PassWork;
+
+    fn work(&self) -> PassWork {
+        match self {
+            Self::Stft(t) => PassWork::Stft(t.work()),
+            Self::Subband(a) => PassWork::Subband(a.work()),
+        }
+    }
+
+    fn forward(&self, x: &[f32], n: usize, w: &mut PassWork, input: &mut Vec<f32>) {
+        match (self, w) {
+            (Self::Stft(t), PassWork::Stft(w)) => t.forward(x, n, w, input),
+            (Self::Subband(a), PassWork::Subband(w)) => a.forward(x, n, w, input),
+            _ => unreachable!("work made by this pass"),
+        }
+    }
+
+    fn inverse(&self, y: &[f32], n: usize, w: &mut PassWork, out: &mut [f32]) {
+        match (self, w) {
+            (Self::Stft(t), PassWork::Stft(w)) => t.inverse(y, n, w, out),
+            (Self::Subband(a), PassWork::Subband(w)) => a.inverse(y, n, w, out),
+            _ => unreachable!("work made by this pass"),
+        }
     }
 }
 
 /// One chunk's STFT into the graph's spectrogram layout `[2, bins, frames,
 /// re/im]` (divided by `norm`) and the stems' iSTFT back (`length = chunk`).
+/// With STFT layout demucs, demucs' `_spec` / `_ispec`; the input then also
+/// carries the chunk's waveform after the spectrogram, the output the stems'
+/// waveforms after theirs, which add to the iSTFT.
 struct Transform<'a> {
     stft: &'a Stft,
     norm: f32,
@@ -459,18 +814,31 @@ struct Transform<'a> {
     /// Zeros after the chunk before the STFT (SCNet).
     pad_right: usize,
     stems: usize,
+    demucs: Option<DemucsLayout>,
+}
+
+/// Frame tile size for cache-friendly spectrogram scatter/gather.
+const SPEC_TILE: usize = 16;
+
+/// One worker's buffers for [`Transform::inverse`].
+struct InverseWorker {
+    stft: StftWork,
+    wave: Vec<f32>,
+    tile: Vec<Complex32>,
 }
 
 /// One thread's buffers for a [`Transform`].
 struct TransformWork {
     stft: StftWork,
     seg: Vec<f32>,
-    wave: Vec<f32>,
+    tile: Vec<Complex32>,
+    workers: Vec<InverseWorker>,
 }
 
 impl<'a> Transform<'a> {
     fn new(stft: &'a Stft, norm: f32, m: &Manifest) -> Self {
-        Self { stft, norm, bins: stft.bins(), frames: m.dim_t, chunk: m.chunk, pad_right: m.pad_right, stems: m.stems.len() }
+        let demucs = (m.stft.layout.as_deref() == Some("demucs")).then(|| DemucsLayout::new(stft.hop, m.chunk));
+        Self { stft, norm, bins: stft.bins(), frames: m.dim_t, chunk: m.chunk, pad_right: m.pad_right, stems: m.stems.len(), demucs }
     }
 
     fn spec_dims(&self) -> [i64; 5] {
@@ -478,30 +846,126 @@ impl<'a> Transform<'a> {
     }
 }
 
+/// Flushes `count` buffered frames from `tile` (`[SPEC_TILE, bins]`) into
+/// `spec_ch` (`[bins, frames, 2]`) starting at frame `t_base`, tiled in
+/// `SPEC_TILE` frequency blocks for L1 locality.
+fn scatter_tile(tile: &[Complex32], bins: usize, frames: usize, t_base: usize, count: usize, norm: f32, spec_ch: &mut [f32]) {
+    for f0 in (0..bins).step_by(SPEC_TILE) {
+        let f1 = (f0 + SPEC_TILE).min(bins);
+        for f in f0..f1 {
+            let row = &mut spec_ch[(f * frames + t_base) * 2..][..count * 2];
+            for dt in 0..count {
+                let v = tile[dt * bins + f];
+                row[dt * 2] = v.re / norm;
+                row[dt * 2 + 1] = v.im / norm;
+            }
+        }
+    }
+}
+
+/// Gathers `count` frames starting at `t_base` from `y_ch` (`[bins, frames, 2]`)
+/// into `tile` (`[SPEC_TILE, bins]`), tiled in `SPEC_TILE` frequency blocks.
+fn gather_tile(y_ch: &[f32], bins: usize, frames: usize, t_base: usize, count: usize, norm: f32, tile: &mut [Complex32]) {
+    for f0 in (0..bins).step_by(SPEC_TILE) {
+        let f1 = (f0 + SPEC_TILE).min(bins);
+        for f in f0..f1 {
+            let row = &y_ch[(f * frames + t_base) * 2..][..count * 2];
+            for dt in 0..count {
+                tile[dt * bins + f] = Complex32::new(row[dt * 2] * norm, row[dt * 2 + 1] * norm);
+            }
+        }
+    }
+}
+
 impl ChunkPass for Transform<'_> {
     type Work = TransformWork;
 
     fn work(&self) -> TransformWork {
-        TransformWork { stft: self.stft.work(), seg: vec![0.0; self.chunk + self.pad_right], wave: vec![0.0; self.chunk] }
+        // demucs: the padded chunk in and the padded inverse out; else the chunk plus padRight in
+        let (seg, wave) = match self.demucs {
+            Some(d) => (d.padded(self.chunk), d.padded(self.chunk)),
+            None => (self.chunk + self.pad_right, 0),
+        };
+        let n_workers = (yojin::runtime::default_cpu_threads() / 2).clamp(1, self.stems * 2);
+        let workers = (0..n_workers)
+            .map(|_| InverseWorker {
+                stft: self.stft.work(),
+                wave: vec![0.0; wave],
+                tile: vec![Complex32::default(); SPEC_TILE * self.bins],
+            })
+            .collect();
+        TransformWork { stft: self.stft.work(), seg: vec![0.0; seg], tile: vec![Complex32::default(); SPEC_TILE * self.bins], workers }
     }
 
     fn forward(&self, x: &[f32], n: usize, w: &mut TransformWork, spec: &mut Vec<f32>) {
         let _span = profile::span("mdxc.stft");
         let (bins, frames, chunk, norm) = (self.bins, self.frames, self.chunk, self.norm);
-        let len = 2 * bins * frames * 2;
+        let ch_len = bins * frames * 2;
+        let len = 2 * ch_len;
+        if let Some(d) = self.demucs {
+            // `_spec`: pad1d(x, (pad, pad + extra), 'reflect'), centred frames, frames 2..2 + T; then the chunks' waveforms
+            spec.resize(n * len + n * 2 * chunk, 0.0);
+            let (specs, waves) = spec.split_at_mut(n * len);
+            for (k, spec) in specs.chunks_exact_mut(len).enumerate() {
+                for (c, spec_ch) in spec.chunks_exact_mut(ch_len).enumerate() {
+                    let x = &x[(k * 2 + c) * chunk..][..chunk];
+                    let right = d.pad + d.extra;
+                    for (i, v) in w.seg[..d.pad].iter_mut().enumerate() {
+                        *v = x[d.pad - i];
+                    }
+                    w.seg[d.pad..d.pad + chunk].copy_from_slice(x);
+                    for (i, v) in w.seg[d.pad + chunk..].iter_mut().enumerate() {
+                        *v = x[chunk - 2 - i];
+                    }
+                    debug_assert_eq!(w.seg.len(), d.pad + chunk + right);
+                    let mut count = 0;
+                    let mut t_base = 0;
+                    self.stft.forward(&w.seg, &mut w.stft, |t, b| {
+                        if !(2..2 + frames).contains(&t) {
+                            return;
+                        }
+                        w.tile[count * bins..][..bins].copy_from_slice(b);
+                        count += 1;
+                        if count == SPEC_TILE {
+                            scatter_tile(&w.tile, bins, frames, t_base, count, norm, spec_ch);
+                            t_base += count;
+                            count = 0;
+                        }
+                    });
+                    if count > 0 {
+                        scatter_tile(&w.tile, bins, frames, t_base, count, norm, spec_ch);
+                    }
+                }
+            }
+            waves.copy_from_slice(&x[..n * 2 * chunk]);
+            return;
+        }
         // Every element is written below; no need to clear what the buffer held.
         spec.resize(n * len, 0.0);
         for (k, spec) in spec.chunks_exact_mut(len).enumerate() {
-            for c in 0..2 {
-                w.seg[..chunk].copy_from_slice(&x[(k * 2 + c) * chunk..][..chunk]);
-                w.seg[chunk..].fill(0.0);
-                self.stft.forward(&w.seg, &mut w.stft, |t, b| {
-                    for (f, v) in b.iter().enumerate() {
-                        let at = ((c * bins + f) * frames + t) * 2;
-                        spec[at] = v.re / norm;
-                        spec[at + 1] = v.im / norm;
+            for (c, spec_ch) in spec.chunks_exact_mut(ch_len).enumerate() {
+                let src = &x[(k * 2 + c) * chunk..][..chunk];
+                let seg: &[f32] = if self.pad_right == 0 {
+                    src
+                } else {
+                    w.seg[..chunk].copy_from_slice(src);
+                    w.seg[chunk..].fill(0.0);
+                    &w.seg
+                };
+                let mut count = 0;
+                let mut t_base = 0;
+                self.stft.forward(seg, &mut w.stft, |_, b| {
+                    w.tile[count * bins..][..bins].copy_from_slice(b);
+                    count += 1;
+                    if count == SPEC_TILE {
+                        scatter_tile(&w.tile, bins, frames, t_base, count, norm, spec_ch);
+                        t_base += count;
+                        count = 0;
                     }
                 });
+                if count > 0 {
+                    scatter_tile(&w.tile, bins, frames, t_base, count, norm, spec_ch);
+                }
             }
         }
     }
@@ -509,22 +973,66 @@ impl ChunkPass for Transform<'_> {
     fn inverse(&self, y: &[f32], n: usize, w: &mut TransformWork, out: &mut [f32]) {
         let _span = profile::span("mdxc.istft");
         let (bins, frames, chunk, norm, stems) = (self.bins, self.frames, self.chunk, self.norm, self.stems);
-        let len = stems * 2 * bins * frames * 2;
-        for k in 0..n {
-            let y = &y[k * len..][..len];
-            for s in 0..stems {
-                for c in 0..2 {
-                    let base = (s * 2 + c) * bins * frames;
-                    // `length = chunk`: SCNet's right padding dropped (`[..., :-p]`); Bandit's chunk runs past the last frame centre.
-                    self.stft.inverse(frames, &mut w.stft, &mut w.wave, |t, b| {
-                        for (f, v) in b.iter_mut().enumerate() {
-                            let at = ((base + f * frames) + t) * 2;
-                            v.re = y[at] * norm;
-                            v.im = y[at + 1] * norm;
-                        }
-                    });
-                    out[((k * stems + s) * 2 + c) * chunk..][..chunk].copy_from_slice(&w.wave);
+        let ch_len = bins * frames * 2;
+        let len = stems * 2 * ch_len;
+        let n_sc = stems * 2;
+        let run_one = |worker: &mut InverseWorker, y_ch: &[f32], wave_xt: Option<&[f32]>, dst: &mut [f32]| {
+            if let Some(d) = self.demucs {
+                self.stft.inverse(frames + 4, &mut worker.stft, &mut worker.wave, |t, b| {
+                    if !(2..2 + frames).contains(&t) {
+                        return;
+                    }
+                    let te = t - 2;
+                    let slot = te % SPEC_TILE;
+                    if slot == 0 {
+                        gather_tile(y_ch, bins, frames, te, SPEC_TILE.min(frames - te), norm, &mut worker.tile);
+                    }
+                    b.copy_from_slice(&worker.tile[slot * bins..][..bins]);
+                });
+                let xt = wave_xt.expect("demucs waveform output");
+                for ((o, &t), &x) in dst.iter_mut().zip(xt).zip(&worker.wave[d.pad..]) {
+                    *o = t + x;
                 }
+            } else {
+                // `length = chunk`: SCNet's right padding dropped (`[..., :-p]`); Bandit's chunk runs past the last frame centre;
+                // SC-Former's left padding cropped (`y[..., pad_left:pad_left + length]`).
+                self.stft.inverse(frames, &mut worker.stft, dst, |t, b| {
+                    let slot = t % SPEC_TILE;
+                    if slot == 0 {
+                        gather_tile(y_ch, bins, frames, t, SPEC_TILE.min(frames - t), norm, &mut worker.tile);
+                    }
+                    b.copy_from_slice(&worker.tile[slot * bins..][..bins]);
+                });
+            }
+        };
+
+        let (specs, waves) = if self.demucs.is_some() { y.split_at(n * len) } else { (y, &[][..]) };
+        for k in 0..n {
+            let yk = &specs[k * len..][..len];
+            let out_k = &mut out[k * n_sc * chunk..][..n_sc * chunk];
+            if w.workers.len() <= 1 {
+                let worker = &mut w.workers[0];
+                for sc in 0..n_sc {
+                    let y_ch = &yk[sc * ch_len..][..ch_len];
+                    let xt = self.demucs.map(|_| &waves[(k * n_sc + sc) * chunk..][..chunk]);
+                    run_one(worker, y_ch, xt, &mut out_k[sc * chunk..][..chunk]);
+                }
+            } else {
+                let per_worker = n_sc.div_ceil(w.workers.len());
+                thread::scope(|s| {
+                    for (wi, (worker, out_part)) in w.workers.iter_mut().zip(out_k.chunks_mut(per_worker * chunk)).enumerate() {
+                        let sc0 = wi * per_worker;
+                        let count = out_part.len() / chunk;
+                        s.spawn(move || {
+                            for j in 0..count {
+                                let sc = sc0 + j;
+                                let y_ch = &yk[sc * ch_len..][..ch_len];
+                                let xt = self.demucs.map(|_| &waves[(k * n_sc + sc) * chunk..][..chunk]);
+                                run_one(worker, y_ch, xt, &mut out_part[j * chunk..][..chunk]);
+                            }
+                        });
+                    }
+                });
             }
         }
     }
@@ -532,10 +1040,29 @@ impl ChunkPass for Transform<'_> {
 
 /// Start of every chunk the demix loop runs (after the border pad).
 fn chunk_starts(len: usize, c: Chunking) -> Vec<usize> {
-    let step = c.chunk / c.overlap;
-    let border = c.chunk - step;
+    let border = c.border();
     let padded = if len > 2 * border && border > 0 { len + 2 * border } else { len };
-    (0..padded).step_by(step.max(1)).collect()
+    padded_starts(padded, c)
+}
+
+/// Start of every chunk of a track of `len` samples, border pad included.
+fn padded_starts(len: usize, c: Chunking) -> Vec<usize> {
+    let step = (c.chunk / c.overlap).max(1);
+    if c.mode != ChunkMode::Deformer {
+        return (0..len).step_by(step).collect();
+    }
+    // inference.py Separator._window_starts
+    let last = len.saturating_sub(c.chunk);
+    let mut starts: Vec<usize> = (0..=last).step_by(step).collect();
+    if starts.last().is_some_and(|&s| s < last) {
+        starts.push(last);
+    }
+    starts
+}
+
+/// DeFormer's overlap-add weight: `torch.hann_window(chunk, periodic=True).clamp_min(1e-2)`.
+fn deformer_window(chunk: usize) -> Vec<f32> {
+    (0..chunk).map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / chunk as f64).cos()).max(1e-2) as f32).collect()
 }
 
 /// Chunk layout of one MDX-C pass.
@@ -547,6 +1074,17 @@ pub struct Chunking {
     pub overlap: usize,
     /// Chunks per model run (runtime batching; never changes the result).
     pub batch: usize,
+    pub mode: ChunkMode,
+}
+
+impl Chunking {
+    /// Reflect padding on both sides of the track: `chunk - step` (generic mode), none in the others.
+    fn border(&self) -> usize {
+        match self.mode {
+            ChunkMode::Generic => self.chunk - self.chunk / self.overlap,
+            ChunkMode::Demucs | ChunkMode::Deformer => 0,
+        }
+    }
 }
 
 /// `torch.linspace(start, end, steps)` in f32 (symmetric evaluation, as torch does).
@@ -596,17 +1134,21 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
     ensure!(c.overlap >= 1 && c.batch >= 1 && c.chunk >= 10, "invalid MDX-C chunking {c:?}");
     let chunk = c.chunk;
     let step = chunk / c.overlap;
-    let fade = chunk / 10;
-    let border = chunk - step;
+    let generic = c.mode == ChunkMode::Generic;
+    // demucs mode: every chunk counts 1.0 everywhere (no fades); DeFormer: one window for every chunk
+    let fade = if generic { chunk / 10 } else { 0 };
+    let border = c.border();
     let length_init = mix.len();
     let padded = length_init > 2 * border && border > 0;
-    let channels: [Vec<f32>; 2] =
-        if padded { [reflect_pad(&mix.l, border, border), reflect_pad(&mix.r, border, border)] } else { [mix.l.clone(), mix.r.clone()] };
+    let channels: [Cow<'_, [f32]>; 2] = if padded {
+        [Cow::Owned(reflect_pad(&mix.l, border, border)), Cow::Owned(reflect_pad(&mix.r, border, border))]
+    } else {
+        [Cow::Borrowed(&mix.l), Cow::Borrowed(&mix.r)]
+    };
     let len = channels[0].len();
-    let starts: Vec<usize> = (0..len).step_by(step.max(1)).collect();
+    let starts = padded_starts(len, c);
 
-    let fadein = linspace(0.0, 1.0, fade);
-    let fadeout = linspace(1.0, 0.0, fade);
+    let (fadein, fadeout) = if fade > 0 { (linspace(0.0, 1.0, fade), linspace(1.0, 0.0, fade)) } else { (Vec::new(), Vec::new()) };
     let mut window_start = vec![1.0f32; chunk];
     let mut window_middle = vec![1.0f32; chunk];
     let mut window_finish = vec![1.0f32; chunk];
@@ -616,6 +1158,11 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
         window_middle[k] *= fadein[k];
         window_middle[chunk - fade + k] *= fadeout[k];
     }
+    if c.mode == ChunkMode::Deformer {
+        window_middle = deformer_window(chunk);
+        window_start.clone_from(&window_middle);
+        window_finish.clone_from(&window_middle);
+    }
 
     let (channels, starts) = (&channels, &starts);
     let (in_tx, in_rx) = sync_channel::<(&[usize], Vec<f32>)>(PIPELINE_DEPTH);
@@ -623,7 +1170,7 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
     let (free_tx, free_rx) = channel::<Vec<f32>>();
     let (back_tx, back_rx) = channel::<Vec<f32>>();
 
-    let (result, counter) = thread::scope(|s| -> Result<_> {
+    let (mut result, counter) = thread::scope(|s| -> Result<_> {
         // Chunks of `chunk` samples every `step` (short ones reflect- or zero-padded), then `pass.forward`.
         s.spawn(move || {
             let mut w = pass.work();
@@ -636,7 +1183,7 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
                         let part = &ch[i..i + length];
                         if length == chunk {
                             batch.extend_from_slice(part);
-                        } else if length > chunk / 2 {
+                        } else if generic && length > chunk / 2 {
                             batch.extend(reflect_pad(part, 0, chunk - length));
                         } else {
                             batch.extend_from_slice(part);
@@ -659,8 +1206,10 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
             let mut counter = vec![0.0f32; len];
             let mut out = Vec::new();
             for (group, y) in out_rx {
-                out.clear();
-                out.resize(group.len() * stems * 2 * chunk, 0.0);
+                let want = group.len() * stems * 2 * chunk;
+                if out.len() != want {
+                    out.resize(want, 0.0);
+                }
                 pass.inverse(&y, group.len(), &mut w, &mut out);
                 let _ = back_tx.send(y);
                 let _ola = profile::span("mdxc.ola");
@@ -709,18 +1258,48 @@ pub fn demix<P: ChunkPass>(mix: &Stereo, c: Chunking, stems: usize, pass: &P, mo
     })?;
 
     let (from, to) = if padded { (border, len - border) } else { (0, len) };
-    let mut sources = Vec::with_capacity(stems);
-    for s in 0..stems {
-        let [l, r] = [0, 1]
-            .map(|ch| result[s * 2 + ch][from..to].iter().zip(&counter[from..to]).map(|(v, n)| v / n.max(1e-10)).collect::<Vec<f32>>());
-        sources.push(Stereo { l, r });
+    let out_len = to - from;
+    for ch in &mut result {
+        for (v, &n) in ch[from..to].iter_mut().zip(&counter[from..to]) {
+            *v /= n.max(1e-10);
+        }
+        if from > 0 {
+            ch.copy_within(from..to, 0);
+        }
+        ch.truncate(out_len);
     }
+    let mut it = result.into_iter();
+    let sources: Vec<Stereo> = (0..stems).map(|_| Stereo { l: it.next().unwrap(), r: it.next().unwrap() }).collect();
     Ok(sources)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `stages` candidate (the fallback when no plan fits) plans with `stagesPoolFactor` on DirectML.
+    #[test]
+    fn stages_candidate_uses_its_pool_factor() {
+        let manifest = |factor: &str| -> Manifest {
+            serde_json::from_str(&format!(
+                r#"{{"format": 4, "modelType": "htdemucs", "source": {{"file": "m", "hash": "h", "config": "c"}}, "uvrData": {{}},
+                "input": "spec", "output": "spec_out", "sampleRate": 44100, "chunk": 4096, "padRight": 0, "dimT": 5,
+                "stft": {{"nFft": 1024, "hop": 1024, "window": "hann", "normalized": false}},
+                "stems": ["A"], "instruments": ["A"], "targetInstrument": null{factor},
+                "stages": [{{"onnx": "s.onnx", "inputs": ["spec"], "outputs": ["spec_out"], "weights": 0,
+                    "memory": {{"perRow": 0, "fixed": 1073741824, "widestPerRow": 0, "widestFixed": 0}}}}]}}"#
+            ))
+            .unwrap()
+        };
+        let base = yojin::plan::base_memory(Backend::Directml);
+        let plain = Plan::fit(&manifest(""), Backend::Directml, 16 << 30).unwrap();
+        assert_eq!((plain.coarse, plain.estimate), (None, base + (3 << 30)));
+        let measured = Plan::fit(&manifest(r#", "stagesPoolFactor": 6"#), Backend::Directml, 16 << 30).unwrap();
+        assert_eq!((measured.coarse, measured.estimate), (None, base + (6 << 30)));
+        // under a budget the default bound fits but the measured one does not: refused
+        assert!(Plan::fit(&manifest(r#", "stagesPoolFactor": 6"#), Backend::Directml, 5 << 30).is_err());
+        assert!(Plan::fit(&manifest(""), Backend::Directml, 5 << 30).is_ok());
+    }
 
     /// Copies chunks through unchanged.
     struct Identity;
@@ -738,15 +1317,124 @@ mod tests {
     }
 
     #[test]
+    fn normalization_uses_the_mono_mix_stats() {
+        // mono = [1, 2, 3, 6]: mean 3, population variance (4 + 1 + 0 + 9) / 4 = 3.5
+        let mix = Stereo { l: vec![0.0, 2.0, 4.0, 6.0], r: vec![2.0, 2.0, 2.0, 6.0] };
+        let n = Normalization::of(&mix);
+        assert_eq!(n, Normalization { mean: 3.0, std: 3.5f32.sqrt() });
+        let s = 3.5f32.sqrt();
+        let x = n.normalize(&mix);
+        assert_eq!(x.l, vec![-3.0 / s, -1.0 / s, 1.0 / s, 3.0 / s]);
+        assert_eq!(x.r, vec![-1.0 / s, -1.0 / s, -1.0 / s, 3.0 / s]);
+        let mut y = Stereo { l: vec![0.0, 1.0], r: vec![-1.0, 2.0] };
+        n.denormalize(&mut y);
+        assert_eq!(y.l, vec![3.0, s + 3.0]);
+        assert_eq!(y.r, vec![3.0 - s, 2.0 * s + 3.0]);
+    }
+
+    #[test]
     fn identity_model_returns_the_mix() {
         let len = 100_000;
         let mix = Stereo { l: (0..len).map(|i| (i as f32 * 0.01).sin()).collect(), r: (0..len).map(|i| (i as f32 * 0.02).cos()).collect() };
         for batch in [1, 3] {
-            let c = Chunking { chunk: 8000, overlap: 4, batch };
-            let out = demix(&mix, c, 1, &Identity, &mut |x, _, _| Ok(x.to_vec())).unwrap();
-            assert_eq!(out[0].len(), len);
-            let err = out[0].l.iter().zip(&mix.l).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(err < 1e-5, "batch {batch}: max error {err}");
+            for mode in [ChunkMode::Generic, ChunkMode::Demucs, ChunkMode::Deformer] {
+                let c = Chunking { chunk: 8000, overlap: 4, batch, mode };
+                let out = demix(&mix, c, 1, &Identity, &mut |x, _, _| Ok(x.to_vec())).unwrap();
+                assert_eq!(out[0].len(), len);
+                let err = out[0].l.iter().zip(&mix.l).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(err < 1e-5, "batch {batch} {mode:?}: max error {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn demucs_mode_averages_unwindowed_chunks() {
+        // MSST demix, demucs mode: chunks at 0, step, 2 step, ... (no border pad), each counted 1.0, the short
+        // tail zero-padded. A model returning each chunk's index + 1 everywhere averages to the mean index there.
+        let (chunk, len) = (100, 230);
+        let mix = Stereo { l: vec![0.5; len], r: vec![0.5; len] };
+        let c = Chunking { chunk, overlap: 2, batch: 1, mode: ChunkMode::Demucs };
+        assert_eq!(chunk_starts(len, c), [0, 50, 100, 150, 200]);
+        let mut k = 0.0;
+        let out = demix(&mix, c, 1, &Identity, &mut |x, _, _| {
+            k += 1.0;
+            // the last chunk (30 samples at 200) is zero-padded, not reflected
+            if k == 5.0 {
+                assert!(x[30..100].iter().all(|&v| v == 0.0));
+            }
+            Ok(vec![k; x.len()])
+        })
+        .unwrap();
+        assert_eq!(out[0].l[10], 1.0);
+        assert_eq!(out[0].l[60], 1.5);
+        assert_eq!(out[0].l[120], 2.5);
+        assert_eq!(out[0].l[220], 4.5);
+    }
+
+    #[test]
+    fn deformer_mode_weighs_chunks_by_a_floored_hann() {
+        let c = Chunking { chunk: 100, overlap: 2, batch: 1, mode: ChunkMode::Deformer };
+        // Separator._window_starts: the last window is flush with the end; one window when the track is shorter
+        assert_eq!(chunk_starts(230, c), [0, 50, 100, 130]);
+        assert_eq!(chunk_starts(200, c), [0, 50, 100]);
+        assert_eq!(chunk_starts(60, c), [0]);
+        let w = deformer_window(100);
+        assert_eq!((w[0], w[50]), (0.01, 1.0));
+        let mix = Stereo { l: vec![0.5; 230], r: vec![0.5; 230] };
+        let mut k = 0.0;
+        let out = demix(&mix, c, 1, &Identity, &mut |x, _, _| {
+            k += 1.0;
+            Ok(vec![k; x.len()])
+        })
+        .unwrap();
+        assert_eq!(out[0].l.len(), 230);
+        assert!((out[0].l[0] - 1.0).abs() < 1e-6);
+        let mean = |i: usize| {
+            let (n, d) = [0, 50, 100, 130]
+                .iter()
+                .enumerate()
+                .filter(|&(_, &s)| (s..s + 100).contains(&i))
+                .fold((0.0, 0.0), |(n, d), (j, &s)| (n + w[i - s] * (j + 1) as f32, d + w[i - s]));
+            n / d
+        };
+        for i in [60, 135, 149, 199, 229] {
+            assert!((out[0].l[i] - mean(i)).abs() < 1e-5, "sample {i}: {} != {}", out[0].l[i], mean(i));
+        }
+    }
+
+    /// demucs `_spec` / `_ispec` at n_fft 16, hop 4 (every bin kept, so the inverse can be exact): chunk 41 is
+    /// reflect-padded by 6 and 6 + 3 to 56 samples, whose centred frames 2..13 the graph sees.
+    #[test]
+    fn demucs_layout_frames_and_inverse() {
+        let chunk = 41;
+        let stft = Stft::with_layout(16, 4, Edges::Centered(Pad::Reflect), Window::Hann, true);
+        let d = DemucsLayout::new(4, chunk);
+        assert_eq!((d.pad, d.extra, d.frames, d.padded(chunk)), (6, 3, 11, 56));
+        let (bins, frames) = (9, 11);
+        let t = Transform { stft: &stft, norm: 4.0, bins, frames, chunk, pad_right: 0, stems: 1, demucs: Some(d) };
+        let x: Vec<f32> = (0..2 * chunk).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+        let mut w = t.work();
+        let mut input = Vec::new();
+        t.forward(&x, 1, &mut w, &mut input);
+        let len = 2 * bins * frames * 2;
+        assert_eq!(&input[len..], &x[..]);
+        // graph frame 0 = centred frame 2 = padded[0..16] = x[6], .., x[1], x[0], .., x[9], windowed; DC / norm
+        let padded: Vec<f32> = (1..=6).rev().map(|k| x[k]).chain(x[..10].iter().copied()).collect();
+        let hann = (0..16).map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / 16.0).cos()) as f32);
+        let dc: f32 = padded.iter().zip(hann).map(|(a, b)| a * b).sum::<f32>() / 4.0;
+        assert!((input[0] - dc).abs() < 1e-5, "{} != {dc}", input[0]);
+        // The graph returns the same spectrogram and waveforms of 1: `_ispec` restores the chunk (plus 1) except
+        // where the zero frames 0, 1 and 13, 14 reach (padded index < 12 and >= 44: chunk samples < 6 and >= 38).
+        let mut y = input[..len].to_vec();
+        y.resize(len + 2 * chunk, 1.0);
+        let mut out = vec![0.0; 2 * chunk];
+        t.inverse(&y, 1, &mut w, &mut out);
+        for c in 0..2 {
+            for i in 6..38 {
+                let (got, want) = (out[c * chunk + i], x[c * chunk + i] + 1.0);
+                assert!((got - want).abs() < 1e-5, "channel {c} sample {i}: {got} != {want}");
+            }
+            assert!((out[c * chunk] - x[c * chunk] - 1.0).abs() > 1e-3, "the zero frames attenuate the first samples");
         }
     }
 }

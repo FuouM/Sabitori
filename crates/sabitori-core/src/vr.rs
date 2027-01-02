@@ -11,6 +11,7 @@
 //! they are recombined. Arithmetic follows UVR's float32 numpy.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
@@ -34,7 +35,7 @@ use crate::{
 };
 
 /// Free batch axis of the exported graph.
-const BATCH_DIM: &str = "batch";
+pub(crate) const BATCH_DIM: &str = "batch";
 /// UVR on Windows: `spec_utils.wav_resolution`, the resampler that recombines bands.
 const RECOMBINE_RES_TYPE: &str = "sinc_fastest";
 /// separate.py `vr_denoiser`'s `cropsize`: the window the deverb/denoise chain's exports are converted at.
@@ -142,7 +143,8 @@ pub struct Source {
 
 impl Manifest {
     pub fn read(dir: &Path) -> Result<Self> {
-        let (path, v) = crate::mdxc::manifest_json(dir, Some("vr"), FORMAT, "re-export it (tools/convert_vr.py) or download it again")?;
+        let (path, v) =
+            crate::mdxc::manifest_json(dir, Some("vr"), FORMAT..=FORMAT, "re-export it (tools/convert_vr.py) or download it again")?;
         let m: Self = serde_json::from_value(v).with_context(|| format!("parsing {}", path.display()))?;
         ensure!(
             m.roi > 0 && m.window == m.roi + 2 * m.offset,
@@ -209,7 +211,7 @@ impl VrModel {
         let (graph, memory, weights) = manifest.for_backend(cfg.backend);
         // The batch is the user's speed knob: no WebGPU cache cap on it.
         let candidate = Candidate {
-            parts: vec![Part { graph: &manifest.onnx, rows: Some(batch), memory, weights }],
+            parts: vec![Part { graph: &manifest.onnx, rows: Some(batch), memory, weights, webgpu_pool_factor: None }],
             dml_fused: true,
             pool_factor: None,
             cache_slices: false,
@@ -223,6 +225,7 @@ impl VrModel {
             outputs: vec![manifest.output.clone()],
             slices: None,
             dims: vec![(BATCH_DIM.to_owned(), batch as i64)],
+            dml_graph_fusion: true,
         };
         let runner = Runner::load(rt, dir, cfg, guard, "VR", vec![stage], &[manifest.output.as_str()], |_, _| Ok(()))?;
         Ok(Self { runner, estimate, manifest, dir: dir.to_owned(), batch, inference_seconds: 0.0 })
@@ -270,7 +273,7 @@ impl VrModel {
         let p = &m.param;
         let load_mix = profile::span("vr.load_mix");
         let (spec, high_end) = loading_mix(mix, sr, p, LoadMode::model(m.vr51), opts.high_end)?;
-        let (mag, phase): (Vec<f32>, Vec<f32>) = spec.data.iter().map(|c| (c.norm(), c.arg())).unzip();
+        let mag: Vec<f32> = spec.data.iter().map(|c| c.norm()).collect();
         drop(load_mix);
         let n_frame = spec.frames;
         let rows = 2 * spec.bins;
@@ -306,18 +309,10 @@ impl VrModel {
             let jobs: Vec<_> = wanted
                 .into_iter()
                 .map(|(name, inverse)| {
-                    let (mask, mag, phase, high_end, m) = (&mask, &mag, &phase, &high_end, &m);
+                    let (mask, spec_data, high_end, m) = (&mask, &spec.data, &high_end, &m);
                     s.spawn(move || -> Result<(String, Stereo)> {
-                        // y_spec = mask * X_mag * exp(1j * X_phase); v_spec = (1 - mask) * ...
-                        let data = mask
-                            .iter()
-                            .zip(mag)
-                            .zip(phase)
-                            .map(|((&k, &a), &ph)| {
-                                let k = if inverse { 1.0 - k } else { k };
-                                Complex32::new(ph.cos(), ph.sin()) * (k * a)
-                            })
-                            .collect();
+                        // y_spec = mask * X; v_spec = (1 - mask) * X
+                        let data = spec_data.iter().zip(mask).map(|(&c, &k)| c * if inverse { 1.0 - k } else { k }).collect();
                         let stem = Spec { bins: spec.bins, frames: n_frame, data };
                         let wave = spec_to_wav(&stem, &m.param, m.vr51, high_end.as_ref())?;
                         let wave = if m.param.sr == MODEL_RATE {
@@ -378,24 +373,20 @@ impl VrModel {
                 m.param.bins + 1
             );
             // spec_utils.wave_to_spectrogram_old
-            let (frames, mut data) = stft(&x.l, DENOISER_N_FFT, DENOISER_HOP);
-            data.extend(stft(&x.r, DENOISER_N_FFT, DENOISER_HOP).1);
+            let stft_plan = Stft::new(DENOISER_N_FFT, DENOISER_HOP, Pad::Zeros);
+            let (frames, mut data) = stft_with(&stft_plan, &x.l);
+            data.extend(stft_with(&stft_plan, &x.r).1);
             Spec { bins: DENOISER_N_FFT / 2 + 1, frames, data }
         };
-        let (mag, phase): (Vec<f32>, Vec<f32>) = spec.data.iter().map(|c| (c.norm(), c.arg())).unzip();
+        let mag: Vec<f32> = spec.data.iter().map(|c| c.norm()).collect();
         let mut inference = 0.0;
         let mask = self.masks(&mag, 2 * spec.bins, spec.frames, 0, run, &mut inference, progress)?;
         self.inference_seconds = inference;
-        // `k * X_mag * exp(1j * X_phase)` with k = mask or 1 - mask
+        // `k * X` with k = mask or 1 - mask
         let masked = |inverse: bool| Spec {
             bins: spec.bins,
             frames: spec.frames,
-            data: mask
-                .iter()
-                .zip(&mag)
-                .zip(&phase)
-                .map(|((&k, &a), &ph)| Complex32::new(ph.cos(), ph.sin()) * ((if inverse { 1.0 - k } else { k }) * a))
-                .collect(),
+            data: spec.data.iter().zip(&mask).map(|(&c, &k)| c * if inverse { 1.0 - k } else { k }).collect(),
         };
         if deverber {
             let [l, r] = spec_to_wav(&masked(false), &m.param, true, None)?;
@@ -404,12 +395,13 @@ impl VrModel {
         } else {
             // spec_utils.spectrogram_to_wave_old, then match_array_shapes(wave, X) on [2, samples]
             let v = masked(true);
+            let stft_plan = Stft::new(DENOISER_N_FFT, DENOISER_HOP, Pad::Zeros);
             let fit = |mut w: Vec<f32>| {
                 w.resize(x.len(), 0.0);
                 w
             };
-            let l = fit(istft(&v, 0, DENOISER_N_FFT, DENOISER_HOP));
-            let r = fit(istft(&v, 1, DENOISER_N_FFT, DENOISER_HOP));
+            let l = fit(istft_with(&stft_plan, &v, 0));
+            let r = fit(istft_with(&stft_plan, &v, 1));
             Ok((Stereo { l, r }, None))
         }
     }
@@ -464,11 +456,8 @@ impl VrModel {
                 let t0 = (first + b) * roi;
                 for r in 0..rows {
                     let src = &result[(b * rows + r) * roi..][..roi];
-                    for (k, &v) in src.iter().enumerate() {
-                        if t0 + k < width {
-                            out[r * width + t0 + k] = v;
-                        }
-                    }
+                    let take = roi.min(width.saturating_sub(t0));
+                    out[r * width + t0..][..take].copy_from_slice(&src[..take]);
                 }
             }
             progress()?;
@@ -507,8 +496,7 @@ impl Spec {
 }
 
 /// librosa 0.9 `stft(y, n_fft, hop_length=hl)` (Hann, centred, zero padding).
-fn stft(x: &[f32], n_fft: usize, hl: usize) -> (usize, Vec<Complex32>) {
-    let s = Stft::new(n_fft, hl, Pad::Zeros);
+fn stft_with(s: &Stft, x: &[f32]) -> (usize, Vec<Complex32>) {
     let (bins, frames) = (s.bins(), s.frames(x.len()));
     let mut data = vec![Complex32::default(); bins * frames];
     let mut w = s.work();
@@ -521,9 +509,8 @@ fn stft(x: &[f32], n_fft: usize, hl: usize) -> (usize, Vec<Complex32>) {
 }
 
 /// librosa 0.9 `istft(spec, hop_length=hl)` of one channel.
-fn istft(spec: &Spec, ch: usize, n_fft: usize, hl: usize) -> Vec<f32> {
-    let s = Stft::new(n_fft, hl, Pad::Zeros);
-    let mut out = vec![0.0; hl * (spec.frames - 1)];
+fn istft_with(s: &Stft, spec: &Spec, ch: usize) -> Vec<f32> {
+    let mut out = vec![0.0; s.hop * (spec.frames - 1)];
     let mut w = s.work();
     s.inverse(spec.frames, &mut w, &mut out, |t, bins| {
         for (b, v) in bins.iter_mut().enumerate() {
@@ -536,21 +523,24 @@ fn istft(spec: &Spec, ch: usize, n_fft: usize, hl: usize) -> Vec<f32> {
 /// `spec_utils.wave_to_spectrogram`.
 fn wave_to_spectrogram(wave: &[Vec<f32>; 2], band: &Band, p: &ModelParam, vr51: bool) -> Spec {
     let [l, r] = wave;
-    let (left, right): (Vec<f32>, Vec<f32>) = if vr51 {
-        (l.clone(), r.clone())
+    let (left, right): (Cow<[f32]>, Cow<[f32]>) = if vr51 {
+        (Cow::Borrowed(l), Cow::Borrowed(r))
     } else if p.reverse {
-        (l.iter().rev().copied().collect(), r.iter().rev().copied().collect())
+        (Cow::Owned(l.iter().rev().copied().collect()), Cow::Owned(r.iter().rev().copied().collect()))
     } else if p.mid_side {
-        (l.iter().zip(r).map(|(a, b)| (a + b) / 2.0).collect(), l.iter().zip(r).map(|(a, b)| a - b).collect())
+        (Cow::Owned(l.iter().zip(r).map(|(a, b)| (a + b) / 2.0).collect()), Cow::Owned(l.iter().zip(r).map(|(a, b)| a - b).collect()))
     } else if p.mid_side_b2 {
-        (l.iter().zip(r).map(|(a, b)| b + a * 0.5).collect(), l.iter().zip(r).map(|(a, b)| a - b * 0.5).collect())
+        (Cow::Owned(l.iter().zip(r).map(|(a, b)| b + a * 0.5).collect()), Cow::Owned(l.iter().zip(r).map(|(a, b)| a - b * 0.5).collect()))
     } else {
-        (l.clone(), r.clone())
+        (Cow::Borrowed(l), Cow::Borrowed(r))
     };
-    let (frames, sl) = stft(&left, band.n_fft, band.hl);
-    let (_, sr) = stft(&right, band.n_fft, band.hl);
+    let s = Stft::new(band.n_fft, band.hl, Pad::Zeros);
+    let ((frames, mut data), (_, sr)) = std::thread::scope(|sc| {
+        let j = sc.spawn(|| stft_with(&s, &left));
+        let sr = stft_with(&s, &right);
+        (j.join().expect("vr stft thread panicked"), sr)
+    });
     let bins = band.n_fft / 2 + 1;
-    let mut data = sl;
     data.extend(sr);
     let mut spec = Spec { bins, frames, data };
     if vr51 {
@@ -575,8 +565,12 @@ fn convert_channels(spec: &mut Spec, band: &Band) {
 
 /// `spec_utils.spectrogram_to_wave`.
 fn spectrogram_to_wave(spec: &Spec, band: &Band, p: &ModelParam, vr51: bool) -> [Vec<f32>; 2] {
-    let wl = istft(spec, 0, band.n_fft, band.hl);
-    let wr = istft(spec, 1, band.n_fft, band.hl);
+    let s = Stft::new(band.n_fft, band.hl, Pad::Zeros);
+    let (wl, wr) = std::thread::scope(|sc| {
+        let j = sc.spawn(|| istft_with(&s, spec, 0));
+        let wr = istft_with(&s, spec, 1);
+        (j.join().expect("vr istft thread panicked"), wr)
+    });
     let zip = |f: &dyn Fn(f32, f32) -> f32, g: &dyn Fn(f32, f32) -> f32| {
         [wl.iter().zip(&wr).map(|(&a, &b)| f(a, b)).collect(), wl.iter().zip(&wr).map(|(&a, &b)| g(a, b)).collect()]
     };
@@ -754,70 +748,84 @@ fn spec_to_wav(spec_m: &Spec, p: &ModelParam, vr51: bool, high_end: Option<&High
     let n = bands.len();
     // mirroring: the high end rebuilt from the mask's own spectrum below the pre-filter
     let extra = high_end.map(|he| mirroring(spec_m, he, p)).transpose()?;
+    let mut offsets = Vec::with_capacity(n);
     let mut offset = 0;
+    for b in &bands {
+        offsets.push(offset);
+        offset += b.crop_stop - b.crop_start;
+    }
+    let band_waves: Vec<[Vec<f32>; 2]> = std::thread::scope(|sc| {
+        let jobs: Vec<_> = bands
+            .iter()
+            .zip(&offsets)
+            .enumerate()
+            .map(|(d, (b, &off))| {
+                let extra = &extra;
+                sc.spawn(move || -> Result<[Vec<f32>; 2]> {
+                    let mut s = Spec::zeros(b.n_fft / 2 + 1, spec_m.frames);
+                    let h = b.crop_stop - b.crop_start;
+                    for ch in 0..2 {
+                        for k in 0..h {
+                            s.row_mut(ch, b.crop_start + k).copy_from_slice(spec_m.row(ch, off + k));
+                        }
+                    }
+                    if d == n - 1 {
+                        if let (Some(he), Some(extra)) = (high_end, extra) {
+                            let max_bin = b.n_fft / 2;
+                            for ch in 0..2 {
+                                for k in 0..he.h {
+                                    s.row_mut(ch, max_bin - he.h + k).copy_from_slice(extra.row(ch, k));
+                                }
+                            }
+                        }
+                        if b.hpf_start.unwrap_or(-1) > 0 {
+                            let (start, stop) = (idx(b.hpf_start, "hpf_start")?, idx(b.hpf_stop, "hpf_stop")? - 1);
+                            if vr51 {
+                                for (bin, g) in hp_filter_mask(s.bins, start, stop).iter().enumerate() {
+                                    s.scale_bin(bin, *g as f32);
+                                }
+                            } else {
+                                fft_hp_filter(&mut s, start, stop);
+                            }
+                        }
+                    } else {
+                        let (lps, lpe) = (idx(b.lpf_start, "lpf_start")?, idx(b.lpf_stop, "lpf_stop")?);
+                        if d > 0 {
+                            let (start, stop) = (idx(b.hpf_start, "hpf_start")?, idx(b.hpf_stop, "hpf_stop")? - 1);
+                            if vr51 {
+                                for (bin, g) in hp_filter_mask(s.bins, start, stop).iter().enumerate() {
+                                    s.scale_bin(bin, *g as f32);
+                                }
+                            } else {
+                                fft_hp_filter(&mut s, start, stop);
+                            }
+                        }
+                        if vr51 {
+                            for (bin, g) in lp_filter_mask(s.bins, lps, lpe).iter().enumerate() {
+                                s.scale_bin(bin, *g as f32);
+                            }
+                        } else {
+                            fft_lp_filter(&mut s, lps, lpe);
+                        }
+                    }
+                    let _istft = profile::span("vr.istft");
+                    Ok(spectrogram_to_wave(&s, b, p, vr51))
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().expect("band istft thread panicked")).collect::<Result<_>>()
+    })?;
+
     let mut wave: Option<[Vec<f32>; 2]> = None;
-    for (d, b) in bands.iter().enumerate() {
-        let mut s = Spec::zeros(b.n_fft / 2 + 1, spec_m.frames);
-        let h = b.crop_stop - b.crop_start;
-        for ch in 0..2 {
-            for k in 0..h {
-                s.row_mut(ch, b.crop_start + k).copy_from_slice(spec_m.row(ch, offset + k));
-            }
-        }
-        offset += h;
+    for (d, (b, w)) in bands.iter().zip(band_waves).enumerate() {
+        let summed = match wave.take() {
+            None => w,
+            Some(acc) => add(acc, w)?,
+        };
         if d == n - 1 {
-            if let (Some(he), Some(extra)) = (high_end, &extra) {
-                let max_bin = b.n_fft / 2;
-                for ch in 0..2 {
-                    for k in 0..he.h {
-                        s.row_mut(ch, max_bin - he.h + k).copy_from_slice(extra.row(ch, k));
-                    }
-                }
-            }
-            if b.hpf_start.unwrap_or(-1) > 0 {
-                let (start, stop) = (idx(b.hpf_start, "hpf_start")?, idx(b.hpf_stop, "hpf_stop")? - 1);
-                if vr51 {
-                    for (bin, g) in hp_filter_mask(s.bins, start, stop).iter().enumerate() {
-                        s.scale_bin(bin, *g as f32);
-                    }
-                } else {
-                    fft_hp_filter(&mut s, start, stop);
-                }
-            }
-            let istft = profile::span("vr.istft");
-            let w = spectrogram_to_wave(&s, b, p, vr51);
-            drop(istft);
-            wave = Some(match wave {
-                None => w,
-                Some(acc) => add(acc, w)?,
-            });
+            wave = Some(summed);
         } else {
             let next_sr = bands[d + 1].sr;
-            let (lps, lpe) = (idx(b.lpf_start, "lpf_start")?, idx(b.lpf_stop, "lpf_stop")?);
-            if d > 0 {
-                let (start, stop) = (idx(b.hpf_start, "hpf_start")?, idx(b.hpf_stop, "hpf_stop")? - 1);
-                if vr51 {
-                    for (bin, g) in hp_filter_mask(s.bins, start, stop).iter().enumerate() {
-                        s.scale_bin(bin, *g as f32);
-                    }
-                } else {
-                    fft_hp_filter(&mut s, start, stop);
-                }
-            }
-            if vr51 {
-                for (bin, g) in lp_filter_mask(s.bins, lps, lpe).iter().enumerate() {
-                    s.scale_bin(bin, *g as f32);
-                }
-            } else {
-                fft_lp_filter(&mut s, lps, lpe);
-            }
-            let istft = profile::span("vr.istft");
-            let w = spectrogram_to_wave(&s, b, p, vr51);
-            drop(istft);
-            let summed = match wave.take() {
-                None => w,
-                Some(acc) => add(acc, w)?,
-            };
             let _resample = profile::span("vr.resample.recombine");
             let mut r = resample::librosa_resample(&summed, b.sr, next_sr, RECOMBINE_RES_TYPE)?;
             wave = Some([r.remove(0), r.remove(0)]);
@@ -873,13 +881,23 @@ fn adjust_aggr(mask: &mut [f32], bins: usize, frames: usize, is_non_accom: bool,
         per[1] += c.right;
     }
     let split = p.bands()?[0].crop_stop.min(bins);
-    for (ch, a) in per.iter().enumerate() {
-        let (low, high) = ((1.0 + a / 3.0) as f32, (1.0 + a) as f32);
-        for bin in 0..bins {
-            let e = if bin < split { low } else { high };
-            mask[(ch * bins + bin) * frames..][..frames].iter_mut().for_each(|v| *v = v.powf(e));
+    let parts = (yojin::runtime::default_cpu_threads() / 2).clamp(1, bins);
+    let bins_per_part = bins.div_ceil(parts).max(1);
+    let (m0, m1) = mask.split_at_mut(bins * frames);
+    std::thread::scope(|s| {
+        for (ch_mask, &a) in [m0, m1].into_iter().zip(&per) {
+            let (low, high) = ((1.0 + a / 3.0) as f32, (1.0 + a) as f32);
+            for (chunk_idx, part) in ch_mask.chunks_mut(bins_per_part * frames).enumerate() {
+                let bin0 = chunk_idx * bins_per_part;
+                s.spawn(move || {
+                    for (local_bin, row) in part.chunks_exact_mut(frames).enumerate() {
+                        let e = if bin0 + local_bin < split { low } else { high };
+                        row.iter_mut().for_each(|v| *v = v.powf(e));
+                    }
+                });
+            }
         }
-    }
+    });
     Ok(())
 }
 

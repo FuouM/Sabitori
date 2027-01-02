@@ -131,6 +131,39 @@ fn start_job(app: AppHandle, state: State<'_, AppState>, request: job::StartJob)
     })
 }
 
+/// The GPU safety ledger of the models dir; `restart`: the fault that stopped this process's GPU work
+/// (its device is gone until the app restarts).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GpuSafetyInfo {
+    ledger: yojin::safety::LedgerState,
+    restart: Option<yojin::safety::Fault>,
+}
+
+#[tauri::command]
+async fn gpu_safety() -> Result<GpuSafetyInfo, String> {
+    tauri::async_runtime::spawn_blocking(|| -> anyhow::Result<GpuSafetyInfo> {
+        let ledger = sabitori_core::gpu_safety::ledger()?.state()?;
+        Ok(GpuSafetyInfo { ledger, restart: yojin::safety::poisoned() })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
+/// Clears the GPU lockout (and with `faults` the recorded faults).
+#[tauri::command]
+async fn clear_gpu_lockout(faults: bool) -> Result<GpuSafetyInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<GpuSafetyInfo> {
+        let ledger = sabitori_core::gpu_safety::ledger()?;
+        ledger.clear(true, faults)?;
+        Ok(GpuSafetyInfo { ledger: ledger.state()?, restart: yojin::safety::poisoned() })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
 /// Cancels the job: the file being separated stops at once, the rest stay queued.
 #[tauri::command]
 fn cancel_job(state: State<'_, AppState>) {
@@ -248,6 +281,8 @@ pub fn run() {
             queue_cancel,
             queue_pause,
             unload_model,
+            gpu_safety,
+            clear_gpu_lockout,
             convert::import_models,
             convert::start_conversion,
             convert::cancel_conversion,

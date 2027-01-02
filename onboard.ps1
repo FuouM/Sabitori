@@ -9,13 +9,19 @@
 # Ends with one line per backend and writes .scratch/onboard/<model>.json. Heavy steps take .scratch/heavy.lock
 # (waits while another job holds it); converter and reference runs go through bg.ps1 / wait.ps1 (logs in .logs/).
 # Needs SABITORI_UVR_DIR (or -UvrDir) and the debug CLI (target\debug\sabitori-cli.exe, or -Cli). Exit 0 = all PASS.
+# -Msst: MODEL is an MSST checkpoint of tools/hf/models.json (an entry with an `msst` block) instead of a UVR one:
+# convert.py --msst, golden tools/golden/msst_reference.py (MSST's own demix); no UVR install needed.
+# -Deformer: MODEL is a DeFormer checkpoint of tools/hf/models.json (an entry with a `deformer` block, gated on Hugging
+# Face): convert.py --deformer, golden tools/golden/deformer_reference.py (Meta's Separator); no UVR install needed.
 param(
     [Parameter(Mandatory)][string]$Model,
     [string]$Backends = 'directml,webgpu',
     [string]$Clip = '.scratch\clip20.wav',
     [switch]$Force,
     [string]$UvrDir = $env:SABITORI_UVR_DIR,
-    [string]$Cli = 'target\debug\sabitori-cli.exe'
+    [string]$Cli = 'target\debug\sabitori-cli.exe',
+    [switch]$Msst,
+    [switch]$Deformer
 )
 $ErrorActionPreference = 'Stop'
 [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
@@ -30,14 +36,19 @@ $Floors = @{
     'Vocal_Restore'                                       = 84  # 84.7-86.8 dB on lowpassed clips
     'mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956' = 90  # 91 dB (60 s), 90.8 on clip44
     'Karaoke_GaboxV1'                                     = 89  # 89.4-89.5 dB
+    'htdemucs_6s.th'                                      = 95  # quiet piano stem: 96.0-98.2 dB (clip44)
 }
 $ProbeRows = 8          # rows a sliced stage is probed with
 $SeparateTimeout = 900  # seconds per separate run
 $ProbeTimeout = 300     # seconds per probe
 $IdenticalDb = 999     # SDR recorded for a channel identical to the golden
 
-if (-not $UvrDir) { throw 'set SABITORI_UVR_DIR (the UVR install) or pass -UvrDir' }
-$env:SABITORI_UVR_DIR = $UvrDir
+if ($Msst -and $Deformer) { throw '-Msst and -Deformer exclude each other' }
+$Hub = $Msst -or $Deformer  # a models.json checkpoint, not one of the UVR install
+if (-not $Hub) {
+    if (-not $UvrDir) { throw 'set SABITORI_UVR_DIR (the UVR install) or pass -UvrDir' }
+    $env:SABITORI_UVR_DIR = $UvrDir
+}
 if (-not $env:SABITORI_MODELS_DIR) { $env:SABITORI_MODELS_DIR = Join-Path $Root 'models' }
 $env:PYTHONWARNINGS = 'ignore'
 $Py = Join-Path $Root 'tools\.venv\Scripts\python.exe'
@@ -46,7 +57,7 @@ $Clip = (Resolve-Path $Clip).Path
 $LockPath = Join-Path $Root '.scratch\heavy.lock'
 $LockTag = "onboard $Model pid $PID"
 $Name = [IO.Path]::GetFileNameWithoutExtension($Model)
-if ([IO.Path]::GetExtension($Model) -notin '.ckpt', '.pth', '.bin') { $Name = $Model }
+if ([IO.Path]::GetExtension($Model) -notin '.ckpt', '.pth', '.bin', '.safetensors') { $Name = $Model }
 $Safe = $Name -replace '[^\w.-]', '_'
 $StateDir = Join-Path $Root ".scratch\onboard\$Safe"
 New-Item -ItemType Directory -Force $StateDir, (Join-Path $Root '.logs') | Out-Null
@@ -81,6 +92,21 @@ function Enter-HeavyLock {
             if (-not $told) { Write-Host "waiting for .scratch\heavy.lock ($(Get-Content $LockPath -Raw -ErrorAction SilentlyContinue))"; $told = $true }
             Start-Sleep -Seconds 2
         }
+    }
+}
+# ---- GPU safety: sabitori-cli's ledger (<models dir>\.gpu-safety.json) runs a graph on a GPU backend only once it
+# is proven there (probes pass --prove, one graph per process) and locks all GPU work at the first device fault, or
+# when a process ended during a graph's first GPU run (a hang, a crash, a timeout kill), until a person clears it
+# (`sabitori-cli gpu-safety --clear`). Checked before and after every GPU step: the first fault stops the onboard.
+# Embargoed models never run on a GPU (a model whose graphs hung the GPU, until its fix is proven; PLAN.md).
+$GpuEmbargo = @()
+function Assert-GpuAllowed([string[]]$StepBackends) {
+    if (-not ($StepBackends | Where-Object { $_ -ne 'cpu' })) { return }
+    if ($GpuEmbargo -contains $Name) { throw "${Name}: embargoed from GPU runs (it hung the GPU)" }
+    $s = (& $Cli --json gpu-safety) -join "`n" | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $s) { throw "sabitori-cli gpu-safety failed (exit $LASTEXITCODE)" }
+    if ($s.lockout) {
+        throw "GPU work is locked: $($s.lockout.message) ($($s.lockout.file) on $($s.lockout.backend)); check the GPU, then sabitori-cli gpu-safety --clear"
     }
 }
 function Exit-HeavyLock {
@@ -124,18 +150,30 @@ $folders = @(
     @{ Dir = 'Apollo_Models'; Ext = '.bin'; Converter = 'convert_apollo.py'; Reference = 'apollo_reference.py' }
 )
 $hit = $null
-foreach ($f in $folders) {
-    $p = Join-Path $UvrDir "models\$($f.Dir)\$Name$($f.Ext)"
-    if (Test-Path -LiteralPath $p) { $hit = $f; $ModelFile = $p; break }
+$hubArg = @()
+if ($Hub) {
+    # convert.py --msst|--deformer --list downloads the checkpoint into .references (checksum checked)
+    $source = if ($Msst) { 'msst' } else { 'deformer' }
+    $hit = @{ Converter = 'convert.py'; Reference = "${source}_reference.py" }
+    $hubArg = @("--$source")
+    $code = Invoke-Native $Py @((Join-Path $Root 'tools\convert.py'), "--$source", '--list', '--model', $Model) (Join-Path $StateDir 'list.txt') (Join-Path $StateDir 'list.err') 1800
+    if ($code -ne 0) { throw "convert.py --$source --list failed for $Model (exit $code): $(Get-Content (Join-Path $StateDir 'list.err') -Raw)" }
+    $ModelFile = Get-ChildItem -LiteralPath (Join-Path $Root ".references\$source-weights") -File | Where-Object { $_.Extension -ne '.checked' } | Where-Object { $_.BaseName -eq $Name -or $_.Name -eq $Model } | Select-Object -First 1 -ExpandProperty FullName
+    if (-not $ModelFile) { throw "$Model was not downloaded into .references\$source-weights" }
+} else {
+    foreach ($f in $folders) {
+        $p = Join-Path $UvrDir "models\$($f.Dir)\$Name$($f.Ext)"
+        if (Test-Path -LiteralPath $p) { $hit = $f; $ModelFile = $p; break }
+    }
+    if (-not $hit) { throw "$Name is not a .ckpt in MDX_Net_Models, a .pth in VR_Models or a .ckpt/.bin in Apollo_Models of $UvrDir" }
 }
-if (-not $hit) { throw "$Name is not a .ckpt in MDX_Net_Models, a .pth in VR_Models or a .ckpt/.bin in Apollo_Models of $UvrDir" }
 $detectKey = Get-Stamp $ModelFile
 $sw.Restart()
 if ($state.detect -and $state.detect.key -eq $detectKey) {
     $detect = $state.detect; $cached = $true
 } else {
     $listOut = Join-Path $StateDir 'list.txt'
-    $code = Invoke-Native $Py @((Join-Path $Root "tools\$($hit.Converter)"), '--list', '--model', (Split-Path $ModelFile -Leaf)) $listOut (Join-Path $StateDir 'list.err') 300
+    $code = Invoke-Native $Py (@((Join-Path $Root "tools\$($hit.Converter)")) + $hubArg + @('--list', '--model', (Split-Path $ModelFile -Leaf))) $listOut (Join-Path $StateDir 'list.err') 300
     $line = Get-Content $listOut | Where-Object { $_ -match '^(.+?)\s+\[([0-9a-f]{32})\]\s+(.*)$' } | Select-Object -First 1
     if ($code -ne 0 -or -not $line) { throw "$($hit.Converter) --list failed for $Name (exit $code): $(Get-Content (Join-Path $StateDir 'list.err') -Raw)" }
     $null = $line -match '^(.+?)\s+\[([0-9a-f]{32})\]\s+(.*)$'
@@ -168,7 +206,8 @@ if (-not $export) {
     Remove-Item -Force -ErrorAction SilentlyContinue $res
     $forceArg = if ($Force) { ' --force' } else { '' }
     Write-Host "converting $($detect.file) ($Family)"
-    $code = Invoke-HeavyJob "onboard_${Safe}_convert" "& '$(Quote $Py)' '$(Quote (Join-Path $Root "tools\$($detect.converter)"))' --model '$(Quote $detect.file)' --verify-audio '$(Quote $Clip)'$forceArg | Out-File -Encoding utf8 '$(Quote $res)'"
+    $hubFlag = if ($Hub) { " $hubArg" } else { '' }
+    $code = Invoke-HeavyJob "onboard_${Safe}_convert" "& '$(Quote $Py)' '$(Quote (Join-Path $Root "tools\$($detect.converter)"))'$hubFlag --model '$(Quote $detect.file)' --verify-audio '$(Quote $Clip)'$forceArg | Out-File -Encoding utf8 '$(Quote $res)'"
     $r = @(Read-Json $res)
     if ($code -ne 0 -or -not $r -or $r[0].error) { throw "conversion failed (exit $code): $(if ($r) { $r[0].error }) (log .logs\onboard_${Safe}_convert.log)" }
     $export = if ($r[0].out) { $r[0].out } else { $r[0].skipped }
@@ -185,6 +224,15 @@ $cliKey = Get-Stamp $Cli
 # ---------------------------------------------------------------- 2. golden
 $refArgs = @()
 if ($detect.converter -eq 'convert.py' -and $Family -in 'MDX23C', 'SCNet', 'Bandit') { $refArgs += '--device', 'cpu' }  # see AGENTS.md
+if ($Msst) {
+    # Sabitori's default MDX-C overlap. The reference runs on CUDA (fp32, TF32 off), except the families with FFTs
+    # inside the network, where cuFFT keeps DC/Nyquist imaginary parts torch CPU and Sabitori drop (see AGENTS.md).
+    # MSST scnet and mdx23c run on CPU as their UVR families do (see AGENTS.md).
+    # sub_roformer: its subband filter bank runs FFTs, and its float32 modulation phases round as torch CPU computes them.
+    $refDevice = if ($Family -in 'scnet', 'scnet_tran', 'scnet_masked', 'sc_former', 'scnet_roformer', 'mdx23c', 'sub_roformer') { 'cpu' } else { 'cuda' }
+    $refArgs = @('--overlap', '2', '--device', $refDevice)
+}
+if ($Deformer) { $refArgs = @('--overlap', '2', '--device', 'cuda') }
 $refScript = Join-Path $Root "tools\golden\$($detect.reference)"
 $clipSha = Get-FileSha $Clip
 $clipBase = [IO.Path]::GetFileNameWithoutExtension($Clip)
@@ -196,12 +244,18 @@ if (-not $cached) {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $golden
     Write-Host "golden: $($detect.reference) $($refArgs -join ' ')"
     $extra = ($refArgs | ForEach-Object { " $_" }) -join ''
-    $code = Invoke-HeavyJob "onboard_${Safe}_golden" "& '$(Quote $Py)' '$(Quote $refScript)' --model '$(Quote $ModelFile)' --input '$(Quote $Clip)' --out '$(Quote $golden)'$extra"
+    $refModel = if ($Hub) { $detect.file } else { $ModelFile }
+    $code = Invoke-HeavyJob "onboard_${Safe}_golden" "& '$(Quote $Py)' '$(Quote $refScript)' --model '$(Quote $refModel)' --input '$(Quote $Clip)' --out '$(Quote $golden)'$extra"
     if ($code -ne 0 -or -not (Test-Path (Join-Path $golden "${clipBase}_timing.json"))) { throw "golden failed (exit $code; log .logs\onboard_${Safe}_golden.log)" }
 }
 Step 'golden' $cached $sw.Elapsed.TotalSeconds
 $summary.golden = $golden
 $goldStems = @(Get-ChildItem -LiteralPath $golden -Filter '*.wav' | Sort-Object Name)
+if ($Msst -and -not $manifest.targetInstrument -and @($manifest.instruments).Count -eq 2) {
+    # As UVR runs a two-instrument MDX-C model, Sabitori writes the first instrument and the mix minus it (named by
+    # UVR's secondary_stem, e.g. Instrumental), not the model's own second output, which MSST writes: compare the first.
+    $goldStems = @($goldStems | Where-Object { $_.Name -like "*_($($manifest.instruments[0])).wav" })
+}
 if (-not $goldStems) { throw "no golden stems in $golden" }
 
 # ---------------------------------------------------------------- 3. probes
@@ -221,8 +275,10 @@ function Get-ProbeGraphs([string]$Backend) {
         foreach ($s in @($set.stages)) {
             $file = if ($s.$variantKey) { $s.$variantKey } else { $s.onnx }
             $dims = if ($s.rows) { @("rows=$([math]::Min([int]$s.rows.size, $ProbeRows))") } else { @() }
-            if (-not ($list | Where-Object { $_.file -eq $file -and $_.noFusion -eq $set.noFusion })) {
-                $list += [pscustomobject]@{ file = $file; dims = $dims; noFusion = $set.noFusion }
+            # A stage marked directmlUnfused runs unfused on DirectML in every plan.
+            $noFusion = $set.noFusion -or ($Backend -eq 'directml' -and $s.directmlUnfused -eq $true)
+            if (-not ($list | Where-Object { $_.file -eq $file -and $_.noFusion -eq $noFusion })) {
+                $list += [pscustomobject]@{ file = $file; dims = $dims; noFusion = $noFusion }
             }
         }
     }
@@ -263,13 +319,15 @@ if (-not $cached) {
         $n = 0
         foreach ($j in $jobs.Values) {
             $n++
-            $argv = @('--json', 'probe', (Join-Path $export $j.graph.file))
+            Assert-GpuAllowed $j.backends
+            $argv = @('--json', 'probe', '--prove', (Join-Path $export $j.graph.file))
             foreach ($b in $j.backends) { $argv += '--backend', $b }
             foreach ($d in $j.graph.dims) { $argv += '--dim', $d }
             if ($j.graph.noFusion) { $argv += '--no-fusion' }
             $out = Join-Path $probeDir "$n.json"
             $code = Invoke-Native $Cli $argv $out (Join-Path $probeDir "$n.err") $ProbeTimeout
             $rep = Read-Json $out
+            Assert-GpuAllowed $j.backends
             foreach ($b in $j.backends) {
                 $r = if ($rep) { @($rep.results) | Where-Object { $_.backend -eq $b } | Select-Object -First 1 } else { $null }
                 $ok = $r -and -not $r.error -and $r.outputsFinite
@@ -308,7 +366,9 @@ foreach ($b in $backendList) {
         Write-Host "separate on $b"
         Enter-HeavyLock
         try {
+            Assert-GpuAllowed @($b)
             $code = Invoke-Native $Cli @('--json', 'separate', $Clip, '--model', $export, '--backend', $b, '--format', 'wav32f', '--out', $out) (Join-Path $out 'separate.json') (Join-Path $out 'separate.err') $SeparateTimeout
+            Assert-GpuAllowed @($b)
         } finally { Exit-HeavyLock }
         $sep = Read-Json (Join-Path $out 'separate.json')
         $r = [ordered]@{ key = $sepKey; exit = $code; seconds = $null; vramPeak = $null; bound = $null; plans = $null; stems = @(); error = $null }
@@ -375,6 +435,12 @@ foreach ($b in $backendList) {
     $allPass = $allPass -and $r.pass
     $lines += "$Name ${b}: SDR min $sdr dB (bar $bar) | bound $bound GB >= peak $peak GB | time $(Fmt $r.seconds '{0:N1}') s | $verdict"
     foreach ($p in $r.problems) { Write-Host "  $b - $p" }
+}
+if ($allPass) {
+    # The export ships this machine's proofs of its graphs (gpu-proofs.json), so its GPU runs need no first run elsewhere.
+    $shipped = (& $Cli --json gpu-safety ship $export) -join "`n" | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $shipped) { throw "sabitori-cli gpu-safety ship $export failed (exit $LASTEXITCODE)" }
+    $summary.proofsShipped = @($shipped.exports)[0].added
 }
 $summary.backends = $results
 $summary.pass = $allPass

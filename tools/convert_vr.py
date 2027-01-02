@@ -88,7 +88,7 @@ def verify_wav(path, tmp):
 def convert_one(info, a, uvr):
     t_start = time.perf_counter()
     out_dir = export_dir(a.out, info.name, f"w{a.window}")
-    if skipped := existing_export(out_dir, a.force, info.name, MANIFEST_FORMAT):
+    if skipped := existing_export(out_dir, a.force, info.name, (MANIFEST_FORMAT,)):
         return skipped
     log(f"{info.name}: {info.param_name}, {'v5.1' if info.vr51 else 'v5'} arch {info.arch}, window {a.window}")
     model = vr_uvr.build_model(info)

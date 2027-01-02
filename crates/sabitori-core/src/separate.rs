@@ -279,6 +279,8 @@ pub struct Separated {
     /// Write only the left channel: Apollo restores a mono input to a mono file (UVR runs it as one channel;
     /// the duplicated channels Sabitori runs are independent rows of the network, so both equal that channel).
     mono: bool,
+    /// Sample rate of every output: the models' ([`ModelInfo::rate`]).
+    rate: u32,
     audio_seconds: f64,
     timings: Timings,
     started: Instant,
@@ -297,7 +299,7 @@ impl Separated {
             }
             events(Event::Writing { path: f.path.clone() });
         }
-        let mono = self.mono;
+        let (mono, rate) = (self.mono, self.rate);
         let files: Vec<StemFile> = std::thread::scope(|s| {
             let handles: Vec<_> = self
                 .outputs
@@ -305,9 +307,9 @@ impl Separated {
                 .map(|(f, audio)| {
                     s.spawn(move || {
                         if mono {
-                            encode::write_mono(&f.path, &audio.l, MODEL_RATE, format).map(|()| f)
+                            encode::write_mono(&f.path, &audio.l, rate, format).map(|()| f)
                         } else {
-                            encode::write(&f.path, &audio, MODEL_RATE, format).map(|()| f)
+                            encode::write(&f.path, &audio, rate, format).map(|()| f)
                         }
                     })
                 })
@@ -422,7 +424,7 @@ struct ModelKey {
 }
 
 enum Loaded {
-    Mdx(MdxModel),
+    Mdx(Box<MdxModel>),
     Mdxc(Box<MdxcModel>),
     Vr(Box<VrModel>),
     Apollo(Box<ApolloModel>),
@@ -542,8 +544,10 @@ impl Separator {
         });
         drop(job_span);
         profile::report();
-        if memory.guard.check().is_err_and(|e| e.is::<yojin::guard::Tripped>()) {
-            // Free the model's GPU and host memory at once.
+        // A memory trip: free the model's GPU and host memory at once. A GPU fault: its device is gone.
+        if memory.guard.check().is_err_and(|e| e.is::<yojin::guard::Tripped>())
+            || outcome.as_ref().is_err_and(crate::gpu_safety::is_gpu_fault)
+        {
             self.model = None;
         }
         outcome
@@ -560,8 +564,13 @@ impl Separator {
         let mono = decoded.channels.len() == 1;
         let (native, rate) = audio::to_stereo(decoded)?;
         let audio_seconds = native.len() as f64 / rate as f64;
-        let mix = if rate == MODEL_RATE { native.clone() } else { audio::resample(&native, rate, MODEL_RATE)? };
-        let src = Source { mix, native: Some((native, rate)) };
+        let model_rate = recipe_rate(&job.recipe)?;
+        let (mix, native) = if rate == model_rate {
+            (native, Native::SameAsMix)
+        } else {
+            (audio::resample(&native, rate, model_rate)?, Native::Resampled(native, rate))
+        };
+        let src = Source { mix, rate: model_rate, native };
         drop(decode);
         run.timings.decode = started.elapsed().as_secs_f64();
         run.checkpoint()?;
@@ -576,6 +585,7 @@ impl Separator {
             base: run.base.clone(),
             outputs: std::mem::take(&mut run.outputs),
             mono: restoring && mono,
+            rate: model_rate,
             audio_seconds,
             timings: std::mem::take(&mut run.timings),
             started,
@@ -595,7 +605,7 @@ impl Separator {
             info.primary = stem.clone();
         }
         if info.kind == Kind::Apollo {
-            let restored = match self.run_model(run, model, StepRole::Main, src)? {
+            let restored = match self.run_model(run, model, StepRole::Main, src, StemChoice::Both)? {
                 Raw::Apollo(a) => a,
                 _ => unreachable!("Apollo model"),
             };
@@ -647,16 +657,23 @@ impl Separator {
 
         let outs = self.main_stems(run, &info, src, Role::Main { primary_only, secondary_only })?;
         // write_audio of a main model: every stem saved under its own name
-        let mut sources: Vec<(String, Stereo)> = Vec::with_capacity(outs.len());
+        let mut sources: Vec<(String, Stereo)> = Vec::with_capacity(if split.is_some() { outs.len() } else { 0 });
         for out in outs {
             let no_vocal_save = inst_only && [VOCALS, BACKING, LEAD].contains(&out.name.as_str());
             let do_not_save_inst = save_vocal_only && sec_bv_rebalance && out.name == INSTRUMENTAL;
             let mut audio = out.audio;
             if !no_vocal_save && !do_not_save_inst {
                 let path = run.stem_path(&format!("{}_({})", run.base, out.name));
-                self.save_with_message(run, &out.name, path, &mut audio)?;
+                if split.is_some() {
+                    self.save_with_message(run, &out.name, path, &mut audio)?;
+                    sources.push((out.name, audio));
+                } else {
+                    self.deverb_and_normalize(run, &out.name, &path, &mut audio)?;
+                    run.outputs.push((StemFile { stem: out.name, path }, audio));
+                }
+            } else if split.is_some() {
+                sources.push((out.name, audio));
             }
-            sources.push((out.name, audio));
         }
 
         // process_vocal_split_chain
@@ -668,7 +685,7 @@ impl Separator {
             return Ok(());
         }
         let inst = get(INSTRUMENTAL);
-        self.vocal_split(run, vs, &split_info, vocals, inst, inst_only, save_vocal_only)
+        self.vocal_split(run, vs, &split_info, vocals, src.rate, inst, inst_only, save_vocal_only)
     }
 
     /// `process_chain_model` and the splitter's `write_audio`: the vocals
@@ -681,6 +698,7 @@ impl Separator {
         vs: &recipe::VocalSplit,
         info: &ModelInfo,
         vocals: &Stereo,
+        src_rate: u32,
         inst: Option<&Stereo>,
         inst_only: bool,
         save_vocal_only: bool,
@@ -701,7 +719,7 @@ impl Separator {
             (true, false) | (false, true) => LEAD,
         };
         let secondary = if primary == LEAD { BACKING } else { LEAD };
-        let src = Source { mix: vocal_source, native: None };
+        let src = Source { mix: vocal_source, rate: src_rate, native: Native::InMemoryStem };
         let outs = self.model_stems(run, info, &src, Role::Split { primary, secondary }, StepRole::VocalSplit)?;
         let save_inst = vs.save_inst && inst.is_some();
         let rebalanced = rate > 0.0;
@@ -749,11 +767,7 @@ impl Separator {
         self.save_with_message(run, label, path, &mut sum)
     }
 
-    /// `save_with_message`: the deverbed and reverb stems first (when the
-    /// stem's label is chosen), then the stem, each normalized when asked
-    /// (UVR's `normalize` scales the array in place, so the caller's copy is
-    /// the normalized one too).
-    fn save_with_message(&mut self, run: &mut FileRun, label: &str, path: PathBuf, audio: &mut Stereo) -> Result<()> {
+    fn deverb_and_normalize(&mut self, run: &mut FileRun, label: &str, path: &Path, audio: &mut Stereo) -> Result<()> {
         if let Some(d) = run.job.chain.deverb.as_ref().filter(|d| d.stems.matches(label)) {
             let (deverbed, reverb) = self.denoise(run, &d.model, audio, true)?;
             let reverb = reverb.expect("the deverber returns the reverb");
@@ -768,6 +782,15 @@ impl Separator {
             run.save(&format!("{label} (Reverb Only)"), rp, reverb);
         }
         ensemble::normalize(audio, run.job.normalize);
+        Ok(())
+    }
+
+    /// `save_with_message`: the deverbed and reverb stems first (when the
+    /// stem's label is chosen), then the stem, each normalized when asked
+    /// (UVR's `normalize` scales the array in place, so the caller's copy is
+    /// the normalized one too).
+    fn save_with_message(&mut self, run: &mut FileRun, label: &str, path: PathBuf, audio: &mut Stereo) -> Result<()> {
+        self.deverb_and_normalize(run, label, &path, audio)?;
         run.outputs.push((StemFile { stem: label.to_owned(), path }, audio.clone()));
         Ok(())
     }
@@ -896,7 +919,12 @@ impl Separator {
     /// One model's stems for `role` (UVR's `seperate` before `final_process`),
     /// with the denoise model applied inside the MDX demix as UVR does.
     fn model_stems(&mut self, run: &mut FileRun, info: &ModelInfo, src: &Source, role: Role, step: StepRole) -> Result<Vec<Out>> {
-        let mut raw = self.run_model(run, &info.path, step, src)?;
+        let vr_stems = match role {
+            Role::Main { primary_only: true, secondary_only: false } => StemChoice::Primary,
+            Role::Main { primary_only: false, secondary_only: true } => StemChoice::Secondary,
+            _ => StemChoice::Both,
+        };
+        let mut raw = self.run_model(run, &info.path, step, src, vr_stems)?;
         if let Some(denoiser) = &run.job.chain.denoise_model {
             self.denoise_raw(run, denoiser, info, &mut raw, &src.mix)?;
         }
@@ -1021,7 +1049,7 @@ impl Separator {
             Kind::Mdx => {
                 let m = MdxModel::load(&self.rt, path, s, job.options.mdx.batch, budget)?;
                 (run.events)(Event::Planned { estimate: m.estimate, budget, runs_per_chunk: 1, batch: Some(m.batch) });
-                Loaded::Mdx(m)
+                Loaded::Mdx(Box::new(m))
             }
         };
         drop(load);
@@ -1032,7 +1060,15 @@ impl Separator {
 
     /// Fetches the graphs the model at `path` runs on `backend` within `budget` (the plan its load
     /// picks) when they are not in its folder. A cancel or memory trip stops the download.
+    /// On a GPU backend, a hub export installed without `gpu-proofs.json` gets the hub's.
     fn fetch_missing(&self, run: &mut FileRun, path: &Path, backend: Backend, budget: u64) -> Result<()> {
+        if backend != Backend::Cpu
+            && !path.join(crate::gpu_safety::PROOFS).is_file()
+            && let Some(fetcher) = &self.fetcher
+        {
+            let guard = &run.memory.guard;
+            fetcher.fetch_proofs(path, &|| guard.check().is_err()).map_err(|e| guard.explain(e))?;
+        }
         let missing = Fetcher::missing(path, &catalog::run_files(path, backend, budget)?);
         if missing.is_empty() {
             return Ok(());
@@ -1054,7 +1090,7 @@ impl Separator {
     }
 
     /// Runs the model at `path` on `src`: its raw output before UVR's stem logic.
-    fn run_model(&mut self, run: &mut FileRun, path: &Path, role: StepRole, src: &Source) -> Result<Raw> {
+    fn run_model(&mut self, run: &mut FileRun, path: &Path, role: StepRole, src: &Source, vr_stems: StemChoice) -> Result<Raw> {
         let kind = model_kind(path);
         self.load(run, path, kind)?;
         let job = run.job;
@@ -1065,14 +1101,25 @@ impl Separator {
         // VR reads files at each band's rate; an in-memory stem goes through a WAV in the output's depth first
         // (`spec_utils.write_array_to_mem`).
         let vr_input: (Cow<Stereo>, u32) = match &src.native {
-            Some((a, r)) => (Cow::Borrowed(a), *r),
-            None => {
+            Native::SameAsMix => (Cow::Borrowed(&src.mix), src.rate),
+            Native::Resampled(a, r) => (Cow::Borrowed(a), *r),
+            Native::InMemoryStem => {
                 let mut q = src.mix.clone();
                 encode::quantize(&mut q, job.format);
                 (Cow::Owned(q), MODEL_RATE)
             }
         };
         let (_, model) = self.model.as_mut().expect("loaded above");
+        let rate = match model {
+            Loaded::Mdxc(m) => m.manifest.sample_rate,
+            Loaded::Mdx(_) | Loaded::Vr(_) | Loaded::Apollo(_) => MODEL_RATE,
+        };
+        ensure!(
+            rate == src.rate,
+            "{} runs at {rate} Hz, but this job's audio is at {} Hz (the main models' rate); models of different sample rates cannot be combined",
+            path.display(),
+            src.rate
+        );
         (run.events)(Event::Step { input: run.input.to_owned(), model: path.to_owned(), role });
         let total = match model {
             Loaded::Mdx(m) => m.runs(src.mix.len(), &mdx_opts),
@@ -1099,7 +1146,7 @@ impl Separator {
                 (Raw::Mdxc(mdxc_sources(man.target_instrument.as_deref(), &src.mix, graph)), m.inference_seconds)
             }
             Loaded::Vr(m) => {
-                let stems = m.separate(&vr_input.0, vr_input.1, &opts.vr, StemChoice::Both, ro, &mut progress)?;
+                let stems = m.separate(&vr_input.0, vr_input.1, &opts.vr, vr_stems, ro, &mut progress)?;
                 (Raw::Vr(stems), m.inference_seconds)
             }
             Loaded::Apollo(m) => (Raw::Apollo(m.restore(&src.mix, opts.apollo_overlap, ro, &mut progress)?), m.inference_seconds),
@@ -1207,11 +1254,39 @@ impl<'a> FileRun<'a> {
     }
 }
 
-/// The input of a model step: the mix at 44.1 kHz, and for a file the audio
-/// at its own rate (VR loads each band from the file at the band's rate).
+enum Native {
+    /// File input already at `Source::rate` — borrow `Source::mix` without cloning.
+    SameAsMix,
+    /// File input at a different sample rate than `Source::rate`.
+    Resampled(Stereo, u32),
+    /// In-memory chain stem (vocal split, etc.) — quantize for VR as UVR's `write_array_to_mem`.
+    InMemoryStem,
+}
+
+/// The input of a model step: the mix at the models' rate (`rate`), and for a
+/// file the audio at its own rate (VR loads each band from the file at the
+/// band's rate).
 struct Source {
     mix: Stereo,
-    native: Option<(Stereo, u32)>,
+    rate: u32,
+    native: Native,
+}
+
+/// The rate every model of `recipe` runs at (MDX-C: the manifest's `sampleRate`, else 44.1 kHz): the job's
+/// audio is resampled to it once and its outputs are written at it.
+fn recipe_rate(recipe: &Recipe) -> Result<u32> {
+    let mut rates = recipe.models().iter().map(|m| ModelInfo::read(m).map(|i| (i.rate, m)));
+    let (rate, first) = rates.next().context("the recipe has no model")??;
+    for r in rates {
+        let (other, model) = r?;
+        ensure!(
+            other == rate,
+            "{} runs at {rate} Hz and {} at {other} Hz; models of different sample rates cannot be ensembled",
+            first.display(),
+            model.display()
+        );
+    }
+    Ok(rate)
 }
 
 /// A model's output before UVR's stem logic.
@@ -1312,7 +1387,12 @@ fn stems(info: &ModelInfo, raw: Raw, mix: &Stereo, role: Role, invert_spec: bool
             pair(p, source, s, secondary, true)
         }
         Raw::Vr(mut v) => {
-            ensure!(v.len() == 2, "VR model returned {} stems", v.len());
+            ensure!(matches!(v.len(), 1 | 2), "VR model returned {} stems", v.len());
+            if v.len() == 1 {
+                let (name, audio) = v.pop().expect("one stem");
+                let stem_role = if secondary_only { StemRole::Secondary } else { StemRole::Primary };
+                return Ok(vec![Out { name, audio, role: stem_role }]);
+            }
             let (s_name, s) = v.pop().expect("two stems");
             let (p_name, p) = v.pop().expect("two stems");
             let (p_name, s_name) = match role {
@@ -1441,6 +1521,8 @@ struct ModelInfo {
     mdxc: Option<(Vec<String>, Option<String>)>,
     /// `check_if_karaokee_model`, from the manifest's `uvrData`.
     flags: ModelFlags,
+    /// Sample rate the model runs at: an MDX-C manifest's `sampleRate`, else 44.1 kHz.
+    rate: u32,
 }
 
 /// UVR model data flags the vocal splitter reads.
@@ -1486,6 +1568,7 @@ impl ModelInfo {
                     primary: p.params()?.primary_stem,
                     mdxc: None,
                     flags: mdx_flags(&p.uvr_data),
+                    rate: MODEL_RATE,
                 }
             }
             Kind::Mdxc => {
@@ -1509,12 +1592,21 @@ impl ModelInfo {
                     primary,
                     mdxc: Some((m.instruments, m.target_instrument)),
                     flags,
+                    rate: m.sample_rate,
                 }
             }
             Kind::Vr => {
                 let m = vr::Manifest::read(path)?;
                 let flags = ModelFlags::from_uvr(&m.uvr_data);
-                Self { path: path.to_owned(), kind, basename: stem_of(&m.source.file), primary: m.primary_stem, mdxc: None, flags }
+                Self {
+                    path: path.to_owned(),
+                    kind,
+                    basename: stem_of(&m.source.file),
+                    primary: m.primary_stem,
+                    mdxc: None,
+                    flags,
+                    rate: MODEL_RATE,
+                }
             }
             Kind::Apollo => Self {
                 path: path.to_owned(),
@@ -1523,6 +1615,7 @@ impl ModelInfo {
                 primary: apollo::STEM.to_owned(),
                 mdxc: None,
                 flags: ModelFlags::default(),
+                rate: MODEL_RATE,
             },
             Kind::SamAudio => {
                 let m = sam_audio::Manifest::read(path)?;
@@ -1677,6 +1770,7 @@ mod tests {
             primary: "All Stems".into(),
             mdxc: Some((vec!["Bass".into(), "Drums".into(), "Other".into(), "Vocals".into()], None)),
             flags: ModelFlags::default(),
+            rate: MODEL_RATE,
         };
         let dict = ["Bass", "Drums", "Other", "Vocals"].iter().enumerate().map(|(i, n)| (n.to_string(), s(&[i as f32]))).collect();
         let pair = |p: String, ps: Stereo, sn: String, ss: Stereo, _first: bool| {
@@ -1724,6 +1818,7 @@ mod tests {
             primary: ALL_STEMS.into(),
             mdxc: Some((names.iter().map(|n| n.to_string()).collect(), None)),
             flags: ModelFlags::default(),
+            rate: MODEL_RATE,
         };
         let dict = || names.iter().enumerate().map(|(i, n)| (n.to_string(), s(&[i as f32 + 1.0]))).collect();
         let pair = |p: String, ps: Stereo, sn: String, ss: Stereo, _first: bool| {
