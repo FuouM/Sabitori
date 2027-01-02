@@ -44,6 +44,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+import sabiconv  # noqa: F401  before torch: it sets torch's CPU allocator
 import torch
 import torch.nn.functional as F
 
@@ -473,7 +474,7 @@ def main():
                         "into .references/msst-weights) instead of the UVR install's")
     p.add_argument("--deformer", action="store_true",
                    help="convert Meta's DeFormer checkpoints of tools/hf/models.json (entries with a `deformer` block; "
-                        "gated on Hugging Face, see sabiconv/deformer.py)")
+                        "weights downloaded into .references/deformer-weights)")
     p.add_argument("--stem-fission", action="store_true",
                    help="convert Meta's Stem Fission models of tools/hf/models.json (entries with a `stemFission` block; "
                         "weights downloaded into .references/stem-fission-weights)")

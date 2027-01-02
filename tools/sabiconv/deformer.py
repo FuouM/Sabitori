@@ -6,9 +6,7 @@ A checkpoint is an entry of `tools/hf/models.json` with a `deformer` block:
 
 Upstream's code and weights are CC-BY-NC 4.0, which Sabitori's AGPL cannot include: nothing of either is in this
 repo. `source()` downloads upstream's code at DEFORMER_COMMIT into `<repo>/.references/deformer-src` and puts it on
-`sys.path`; `scan()` takes the checkpoints from `<repo>/.references/deformer-weights`, downloading missing ones. The
-Hugging Face repo is gated: accept its form in a browser once, then set `HF_TOKEN` or run `huggingface-cli login`
-(or put the .pt file into the folder by hand; it is checked the same way).
+`sys.path`; `scan()` takes the checkpoints from `<repo>/.references/deformer-weights`, downloading missing ones.
 """
 
 import dataclasses
@@ -70,14 +68,8 @@ def _weights(name, block):
     path = os.path.join(WEIGHTS_DIR, name)
     if not os.path.isfile(path):
         from huggingface_hub import hf_hub_download
-        from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
 
-        try:
-            hf_hub_download(block["repo"], name, local_dir=WEIGHTS_DIR)
-        except (GatedRepoError, RepositoryNotFoundError) as e:
-            raise SystemExit(f"{name}: https://huggingface.co/{block['repo']} is gated: accept its form while logged in, "
-                             f"then set HF_TOKEN or run huggingface-cli login (or put {name} into {WEIGHTS_DIR}). "
-                             f"{type(e).__name__}") from e
+        hf_hub_download(block["repo"], name, local_dir=WEIGHTS_DIR)
     stat = os.stat(path)
     stamp, done = f"{block['sha256']} {stat.st_size} {stat.st_mtime_ns}", path + ".checked"
     if os.path.isfile(done):
@@ -120,7 +112,7 @@ def scan(names):
     for name in files:
         info = model_info(_weights(name, known[name]["deformer"]), name)
         want = known[name]["hash"]
-        if want is None:  # the tail hash is only known once someone holds the gated file
+        if want is None:  # only known once someone holds the file
             print(f"{name}: models.json has no tail hash yet; set \"hash\": \"{info.hash}\" before publishing", file=sys.stderr)
         elif want != info.hash:
             raise SystemExit(f"{name}: tail hash {info.hash}, models.json says {want}")
@@ -141,13 +133,13 @@ def _in_chunks(f, x, n):
 
 
 def _run_in_row_chunks():
-    """Memory only: upstream's attention, MLP and fusion layers on chunks of their batch rows. Rows are independent
-    and each runs the same ops, so the values are the same to float rounding. Whole, the MLP of the top fusion level
-    alone holds a 10 GB hidden tensor (12 slots x 616 rows x 348 tokens x 1024)."""
+    """Memory only: upstream's inference forward on chunks of independent rows, the De-Mix layers in place, the decoder
+    one slot at a time. Each row runs the same ops, so the values are the same to float rounding. Whole, the MLP of the
+    top fusion level alone holds a 10 GB hidden tensor (12 slots x 616 rows x 348 tokens x 1024)."""
     import torch
-    from deformer.model import blocks, layers
+    from deformer.model import blocks, deformer, layers
 
-    attention, mlp, fuse = layers.ResidualAttention.forward, layers.ResidualMLP.forward, blocks.JointFusionLayer._fuse
+    attention, mlp = layers.ResidualAttention.forward, layers.ResidualMLP.forward
     if hasattr(attention, "sabitori"):
         return
 
@@ -158,15 +150,35 @@ def _run_in_row_chunks():
         flat = x.reshape(-1, *x.shape[-2:])
         return _in_chunks(lambda c: mlp(self, c), flat, 64).view(x.shape)
 
-    def fuse_per_slot(self, x, skip):
-        out = torch.empty_like(x)
-        for k in range(x.shape[0]):
-            out[k : k + 1] = fuse(self, x[k : k + 1], skip[k : k + 1])
+    def axial_block(self, x):
+        """AxialJointBlock.forward, overwriting `x` [B, K, Fr, T, C] (DeMixBottleneck never reads it again)."""
+        for axis, attn in ((2, self.time_attn), (3, self.freq_attn)):
+            for part in x.split(16, dim=axis):
+                rows = part.movedim(axis, 1)  # [B, rows, K, tokens, C]
+                part.copy_(attn(rows.flatten(2, 3).flatten(0, 1)).view(rows.shape).movedim(1, axis))
+        for part in x.split(1, dim=1):
+            part.copy_(self.mlp(part))
+        return x
+
+    def decode_per_slot(self, x, levels, rows_per_item):
+        """DeFormer._decode of one item's `rows_per_item` slots: they share every layer but the last up-sampling."""
+        if x.shape[0] != rows_per_item:
+            raise ValueError("the slot-wise decoder takes one item at a time")
+        out = None
+        for k in range(rows_per_item):
+            h = x[k : k + 1]
+            for fusion, up, (skip, sizes, sizes_in) in zip(self.fusions, self.upsamplers, reversed(levels)):
+                h = fusion(h, skip)
+                h = (up.slots[k] if isinstance(up, blocks.PerSlotReadout) else up)(h, sizes, sizes_in)
+            if out is None:
+                out = h.new_empty([rows_per_item, *h.shape[1:]])
+            out[k] = h[0]
         return out
 
     chunked_attention.sabitori = True
     layers.ResidualAttention.forward, layers.ResidualMLP.forward = chunked_attention, chunked_mlp
-    blocks.JointFusionLayer._fuse = fuse_per_slot
+    blocks.AxialJointBlock.forward = axial_block
+    deformer.DeFormer._decode = decode_per_slot
 
 
 def build_model(info):

@@ -11,8 +11,8 @@
 # Needs SABITORI_UVR_DIR (or -UvrDir) and the debug CLI (target\debug\sabitori-cli.exe, or -Cli). Exit 0 = all PASS.
 # -Msst: MODEL is an MSST checkpoint of tools/hf/models.json (an entry with an `msst` block) instead of a UVR one:
 # convert.py --msst, golden tools/golden/msst_reference.py (MSST's own demix); no UVR install needed.
-# -Deformer: MODEL is a DeFormer checkpoint of tools/hf/models.json (an entry with a `deformer` block, gated on Hugging
-# Face): convert.py --deformer, golden tools/golden/deformer_reference.py (Meta's Separator); no UVR install needed.
+# -Deformer: MODEL is a DeFormer checkpoint of tools/hf/models.json (an entry with a `deformer` block): convert.py
+# --deformer, golden tools/golden/deformer_reference.py (Meta's Separator); no UVR install needed.
 # -StemFission: MODEL is a Stem Fission model of tools/hf/models.json (an entry with a `stemFission` block): convert.py
 # --stem-fission, golden tools/golden/stem_fission_reference.py (Meta's StemSeparator); no UVR install needed. The clip's
 # length must be a multiple of 4 s (see the reference script).
@@ -41,6 +41,7 @@ $Floors = @{
     'mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956' = 90  # 91 dB (60 s), 90.8 on clip44
     'Karaoke_GaboxV1'                                     = 89  # 89.4-89.5 dB
     'htdemucs_6s.th'                                      = 95  # quiet piano stem: 96.0-98.2 dB (clip44)
+    'deformer_s'                                          = 75  # near-silent stems (sitar -62 dBFS: 76.6 dB); error -136 dBFS or less on all 12
 }
 $ProbeRows = 8          # rows a sliced stage is probed with
 $SeparateTimeout = if ($StemFission) { 5400 } else { 900 }  # seconds per separate run (v1-Large: 9 passes per chunk)
@@ -55,6 +56,7 @@ if (-not $Hub) {
 }
 if (-not $env:SABITORI_MODELS_DIR) { $env:SABITORI_MODELS_DIR = Join-Path $Root 'models' }
 $env:PYTHONWARNINGS = 'ignore'
+$env:MIMALLOC_PURGE_DELAY = '0'  # the golden scripts import torch before sabiconv, which sets it for the converters
 $Py = Join-Path $Root 'tools\.venv\Scripts\python.exe'
 $Cli = (Resolve-Path $Cli).Path
 $Clip = (Resolve-Path $Clip).Path
@@ -177,7 +179,9 @@ if ($state.detect -and $state.detect.key -eq $detectKey) {
     $detect = $state.detect; $cached = $true
 } else {
     $listOut = Join-Path $StateDir 'list.txt'
-    $code = Invoke-Native $Py (@((Join-Path $Root "tools\$($hit.Converter)")) + $hubArg + @('--list', '--model', (Split-Path $ModelFile -Leaf))) $listOut (Join-Path $StateDir 'list.err') 300
+    # a Stem Fission model is several files, so a hub model is asked for by its models.json name
+    $listName = if ($Hub) { $Model } else { Split-Path $ModelFile -Leaf }
+    $code = Invoke-Native $Py (@((Join-Path $Root "tools\$($hit.Converter)")) + $hubArg + @('--list', '--model', $listName)) $listOut (Join-Path $StateDir 'list.err') 300
     $line = Get-Content $listOut | Where-Object { $_ -match '^(.+?)\s+\[([0-9a-f]{32})\]\s+(.*)$' } | Select-Object -First 1
     if ($code -ne 0 -or -not $line) { throw "$($hit.Converter) --list failed for $Name (exit $code): $(Get-Content (Join-Path $StateDir 'list.err') -Raw)" }
     $null = $line -match '^(.+?)\s+\[([0-9a-f]{32})\]\s+(.*)$'

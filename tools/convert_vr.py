@@ -35,6 +35,7 @@ import warnings
 
 import numpy as np
 import soundfile as sf
+import sabiconv  # noqa: F401  before torch: it sets torch's CPU allocator
 import torch
 from torch import nn
 

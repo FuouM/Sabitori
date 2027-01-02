@@ -339,8 +339,10 @@ class Condition(nn.Module):
                 part = (f[::stride] * adapter.layer_weight[layer : layer + count]).sum(1)
                 sums[i] = part if sums[i] is None else sums[i] + part
             layer += count
-        # `on` reads an input: a graph output that is a constant is not portable
-        outs, length = [self.on + 0 * features[0][:1, 0, :1]], self.frames
+        # `on` reads an input: a graph output that is a constant is not portable. The zeros at its full shape: DirectML's
+        # fusion refuses the broadcast forms (80070057 when the session loads)
+        zeros = 0 * features[0][:1, :1, :3].reshape(1, 3).expand(self.frames, 3)
+        outs, length = [self.on + zeros], self.frames
         for i, (adapter, x) in enumerate(zip(self.adapters, sums)):
             x = adapter.proj_out(F.gelu(adapter.proj_in(x + adapter.layer_bias)))
             x = adapter.conv(x.T.unsqueeze(0))[0].T

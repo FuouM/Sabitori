@@ -18,11 +18,16 @@ verifies and writes them.
     cli          logging, models dir, the converters' per-model job loop
 
 Importing the package puts the vendored model sources (`tools/vendor`) and the golden helpers (`tools/golden`:
-resampy 0.2.2, librosa 0.9.2's API) on `sys.path`, as the converters and golden scripts import them.
+resampy 0.2.2, librosa 0.9.2's API) on `sys.path`, as the converters and golden scripts import them. It also makes
+torch's CPU allocator return freed memory at once, which only works when it is imported before torch.
 """
 
 import os
 import sys
+
+# mimalloc (torch on Windows) keeps freed blocks committed until later allocations purge them: a DeFormer conversion
+# held 4 GB of them, enough to trip the RAM watchdog.
+os.environ.setdefault("MIMALLOC_PURGE_DELAY", "0")
 
 TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for _path in (

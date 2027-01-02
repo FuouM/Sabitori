@@ -47,7 +47,7 @@ from deformer.model import layers as layers_mod  # noqa: E402  upstream, on sys.
 from deformer.model import sparse as sparse_mod  # noqa: E402
 
 CPU_STAGE_PASS = True  # one chunk's stage tensors (two of 1.2 GB) plus the model leave no room on smaller GPUs
-PASS_ROWS = 32  # untraced (the stage pass), Fuse runs on this many rows at a time
+PASS_ROWS = 4  # untraced (the stage pass), row-sliced stages run on this many rows only
 VERIFY_PLANS = False
 SCORES_MAX = 8 << 20  # D1: attention scores of one query chunk, bytes per row
 
@@ -70,7 +70,7 @@ def _gated_conv_forward(self, x):
 
 
 def _attention_forward(self, x, ids):
-    """D1, D2, R9: JointAttention.forward (layers.py). Untraced (the stage pass, on full rows) it takes torch's
+    """D1, D2, R9: JointAttention.forward (layers.py). Untraced (the stage pass) it takes torch's
     fused attention, as upstream."""
     B, L, C = x.shape
     q, k, v = self.qkv(x).view(B, L, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
@@ -131,7 +131,22 @@ class Encoder(nn.Module):
         return tuple(x[0].permute(1, 2, 0) for x in (latent, *(skip for skip, _, _ in levels)))
 
 
-class DemixTime(nn.Module):
+class Rows(nn.Module):
+    """A row-sliced stage: `run` on rows of any height. Untraced, on the first PASS_ROWS rows, repeated to the full
+    height: the stage pass only gives later stages something of the right shape to be traced on, and on every row it
+    needs 9 GB (DeFormer S) and minutes."""
+
+    IN_AXES, OUT_AXIS = (0,), 0  # the row axis of each input and of the output
+
+    def forward(self, *xs):
+        rows = xs[0].shape[self.IN_AXES[0]]
+        if torch.jit.is_tracing() or rows <= PASS_ROWS:
+            return self.run(*xs)
+        y = self.run(*(x.narrow(axis, 0, PASS_ROWS) for x, axis in zip(xs, self.IN_AXES)))
+        return y.index_select(self.OUT_AXIS, torch.arange(rows, device=y.device) % PASS_ROWS)
+
+
+class DemixTime(Rows):
     """AxialJointBlock's time attention on [rows, K, T, C]; layer 0 takes the latent [rows, T, C'] and first runs
     DeMixBottleneck's expansion into slots."""
 
@@ -139,7 +154,7 @@ class DemixTime(nn.Module):
         super().__init__()
         self.b, self.attn, self.first = bottleneck, bottleneck.blocks[i].time_attn, i == 0
 
-    def forward(self, x):
+    def run(self, x):
         if self.first:
             _, T, _ = x.shape
             x = self.b.expand(x).view(-1, T, self.b.n_slots, self.b.width).permute(0, 2, 1, 3)
@@ -148,16 +163,18 @@ class DemixTime(nn.Module):
         return self.attn(x.reshape(-1, K * T, C)).view(-1, K, T, C)
 
 
-class DemixFreq(nn.Module):
+class DemixFreq(Rows):
     """AxialJointBlock's frequency attention and MLP on [Fr, K, rows, C]; the last layer also runs
     DeMixBottleneck's contraction and per-slot affine."""
+
+    IN_AXES, OUT_AXIS = (2,), 2
 
     def __init__(self, bottleneck, i):
         super().__init__()
         block = bottleneck.blocks[i]
         self.b, self.attn, self.mlp, self.last = bottleneck, block.freq_attn, block.mlp, i == len(bottleneck.blocks) - 1
 
-    def forward(self, x):
+    def run(self, x):
         Fr, K, _, C = x.shape
         h = self.attn(x.permute(2, 1, 0, 3).reshape(-1, K * Fr, C))
         h = self.mlp(h).view(-1, K, Fr, C)
@@ -170,44 +187,45 @@ class DemixFreqLast(DemixFreq):
     """The last layer's: its own kind for the stage memory measurement (sabiconv.memory.Measured)."""
 
 
-class Fuse(nn.Module):
+class Fuse(Rows):
     """JointFusionLayer on [rows, K, T, C] and the level's skip [rows, T, C], the same for every slot."""
+
+    IN_AXES = (0, 0)
 
     def __init__(self, fusion):
         super().__init__()
         self.f = fusion
 
-    def forward(self, x, skip):
-        if not torch.jit.is_tracing() and x.shape[0] > PASS_ROWS:
-            out = torch.empty_like(x)
-            for i in range(0, x.shape[0], PASS_ROWS):
-                out[i : i + PASS_ROWS] = self(x[i : i + PASS_ROWS], skip[i : i + PASS_ROWS])
-            return out
+    def run(self, x, skip):
         _, K, T, C = x.shape
         h = torch.cat([x, skip.unsqueeze(1).expand(-1, K, -1, -1)], dim=2).reshape(-1, 2 * T, C)
         h = self.f.mlp(self.f.attn(h))
         return self.f.proj(torch.cat([h[:, :T], h[:, T:]], dim=-1)).view(-1, K, T, C)
 
 
-class Up(nn.Module):
+class Up(Rows):
     """BandSplitUp, shared by the slots, on [Fr', K, rows, C'] -> [Fr, K, rows, C]."""
+
+    IN_AXES, OUT_AXIS = (2,), 2
 
     def __init__(self, up, sizes, sizes_out):
         super().__init__()
         self.up, self.sizes, self.sizes_out = up, sizes, sizes_out
 
-    def forward(self, x):
+    def run(self, x):
         return self.up(x.permute(1, 3, 0, 2), self.sizes, self.sizes_out).permute(2, 0, 3, 1)
 
 
-class Readout(nn.Module):
+class Readout(Rows):
     """PerSlotReadout, one BandSplitUp per slot, to the output spectrogram [1, K, 2, F, rows, 2]."""
+
+    IN_AXES, OUT_AXIS = (2,), 4
 
     def __init__(self, readout, sizes, sizes_out, channels):
         super().__init__()
         self.slots, self.sizes, self.sizes_out, self.channels = readout.slots, sizes, sizes_out, channels
 
-    def forward(self, x):
+    def run(self, x):
         outs = [up(x[:, k : k + 1].permute(1, 3, 0, 2), self.sizes, self.sizes_out) for k, up in enumerate(self.slots)]
         y = cat_tree(outs, 0)  # [K, 2 * channels, F, rows]
         return y.view(len(self.slots), self.channels, 2, sum(self.sizes_out), -1).permute(0, 1, 3, 4, 2).unsqueeze(0)

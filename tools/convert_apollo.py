@@ -35,6 +35,7 @@ import sys
 import time
 
 import numpy as np
+import sabiconv  # noqa: F401  before torch: it sets torch's CPU allocator
 import torch
 import torch.nn.functional as F
 from torch import nn
