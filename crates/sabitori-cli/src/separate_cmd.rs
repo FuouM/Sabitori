@@ -19,6 +19,7 @@ use sabitori_core::{
     gpu_safety, hub,
     mdx::MdxOptions,
     recipe::{Chain, Deverb, DeverbStems, Ensemble, EnsembleStems, ModelOptions, Recipe, SecondaryModel, StemClass, VocalSplit},
+    sam_audio::SamOptions,
     separate::{Event, FileResult, Inputs, Job, QueueEvent, Separator, StemChoice},
     vr::{self, VrOptions},
 };
@@ -112,8 +113,24 @@ pub struct SeparateArgs {
     mdxc_overlap: usize,
     /// A multi-stem MDX-C model (more than two stems): write only this stem and `No <stem>`
     /// (UVR's stem selector; default: every stem). With --stems primary|secondary as for two stems.
-    #[arg(long)]
+    /// A SAM-Audio model: one of its prompts' stems, and the mix without it.
+    #[arg(long, visible_alias = "stem")]
     mdxc_stem: Option<String>,
+    /// SAM-Audio sampler steps, two model runs each (its own: 16).
+    #[arg(long, default_value_t = sabitori_core::sam_audio::DEFAULT_STEPS)]
+    sam_steps: usize,
+    /// SAM-Audio chunk length in seconds (it was trained on about 10 s clips).
+    #[arg(long, default_value_t = sabitori_core::sam_audio::DEFAULT_CHUNK_SECONDS)]
+    sam_chunk: f64,
+    /// SAM-Audio cross-fade between chunks, seconds.
+    #[arg(long, default_value_t = sabitori_core::sam_audio::DEFAULT_OVERLAP_SECONDS)]
+    sam_overlap: f64,
+    /// SAM-Audio noise seed (same seed, same output).
+    #[arg(long, default_value_t = 0)]
+    sam_seed: u64,
+    /// SAM-Audio: separate the mono downmix, as SAM-Audio itself does (half the work; mono stems).
+    #[arg(long)]
+    sam_mono: bool,
     /// Apollo overlap: chunks start every chunk/N samples, 0 = every chunk (UVR default 2).
     #[arg(long, default_value_t = sabitori_core::apollo::DEFAULT_OVERLAP)]
     apollo_overlap: usize,
@@ -379,6 +396,13 @@ pub fn separate(json: bool, a: SeparateArgs) -> Result<bool> {
             mdxc_overlap: a.mdxc_overlap,
             mdxc_stem: a.mdxc_stem.clone(),
             apollo_overlap: a.apollo_overlap,
+            sam: SamOptions {
+                steps: a.sam_steps,
+                chunk_seconds: a.sam_chunk,
+                overlap_seconds: a.sam_overlap,
+                seed: a.sam_seed,
+                mono: a.sam_mono,
+            },
             vr: VrOptions {
                 aggression: a.aggression,
                 tta: a.tta,

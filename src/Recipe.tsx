@@ -64,9 +64,10 @@ function admits(m: CatalogModel, stemPair: string): boolean {
   return m.primaryStem === primary || m.primaryStem === secondary || m.mdxStems.includes(primary);
 }
 
-/** The models the ensemble list offers for the chosen main stem pair: ready, and not Apollo (it restores, it has no stems). */
+/** The models the ensemble list offers for the chosen main stem pair: ready, and not Apollo (it restores, it has no stems) or
+ * SAM-Audio (it runs on its own). */
 function ensembleCandidates(ready: CatalogModel[], s: RecipeSettings): CatalogModel[] {
-  return ready.filter((m) => m.family !== "apollo" && admits(m, s.ensembleStems));
+  return ready.filter((m) => m.family !== "apollo" && m.family !== "samAudio" && admits(m, s.ensembleStems));
 }
 
 /** The chosen ensemble models the main stem pair admits, in catalog order. */

@@ -12,6 +12,7 @@ pub mod mdx;
 pub mod mdxc;
 pub mod recipe;
 pub mod resample;
+pub mod sam_audio;
 pub mod samplerate;
 pub mod separate;
 pub mod stages;

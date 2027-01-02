@@ -49,6 +49,8 @@ fn script(family: Family) -> Option<&'static str> {
         Family::MdxC => Some("convert.py"),
         Family::Vr => Some("convert_vr.py"),
         Family::Apollo => Some("convert_apollo.py"),
+        // Not a UVR model: tools/convert_sam_audio.py converts it from Hugging Face.
+        Family::SamAudio => None,
     }
 }
 

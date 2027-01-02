@@ -11,7 +11,7 @@ use yojin::{
     safety::{DeviceLost, GpuLockout, Ledger, Policy, Proof, Proofs, Safety, Unproven},
 };
 
-use crate::{catalog, mdx, mdxc, vr};
+use crate::{catalog, mdx, mdxc, sam_audio, vr};
 
 /// The ledger's file name in the models dir.
 pub const LEDGER: &str = ".gpu-safety.json";
@@ -65,6 +65,10 @@ pub fn probe_graphs(dir: &Path, backend: Backend) -> Result<Vec<ProbeGraph>> {
         add(ProbeGraph { file: p.onnx, dims: vec![(mdx::BATCH_DIM.to_owned(), 1)], dml_graph_fusion: true });
     } else if let Ok(m) = vr::Manifest::read(dir) {
         add(ProbeGraph { file: m.for_backend(backend).0.to_owned(), dims: vec![(vr::BATCH_DIM.to_owned(), 1)], dml_graph_fusion: true });
+    } else if let Ok(m) = sam_audio::Manifest::read(dir) {
+        if m.backends.contains(&backend) {
+            m.probe_graphs().into_iter().for_each(add);
+        }
     } else {
         let m = mdxc::Manifest::read(dir)?;
         let plans = m.plans.iter().filter(|p| p.backends.contains(&backend)).map(|p| (&p.stages, p.dml_graph_fusion));

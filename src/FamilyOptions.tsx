@@ -1,7 +1,7 @@
-/** Per-family model options UVR exposes: VR Architecture and Apollo. (MDX-Net and MDX-C options live in App's inspector.) */
+/** Per-family model options: VR Architecture and Apollo (as UVR exposes them), SAM-Audio. (MDX-Net and MDX-C options live in App's inspector.) */
 import { Show } from "solid-js";
 import { Select, Switch } from "soulwindow/solid";
-import type { CatalogModel, VrOptions } from "./api";
+import type { CatalogModel, SamOptions, VrOptions } from "./api";
 import { Row } from "./Row";
 
 export interface FamilySettings {
@@ -10,6 +10,7 @@ export interface FamilySettings {
   apolloChunk: number;
   /** Apollo "Overlap", 0–50. */
   apolloOverlap: number;
+  sam: SamOptions;
 }
 
 /** UVR's defaults. */
@@ -17,6 +18,7 @@ export const FAMILY_DEFAULTS: FamilySettings = {
   vr: { aggression: 5, tta: false, postProcess: false, postProcessThreshold: 0.2, highEnd: false },
   apolloChunk: 5,
   apolloOverlap: 2,
+  sam: { steps: 16, chunkSeconds: 10, overlapSeconds: 2, seed: 0, mono: false },
 };
 
 /** UVR `POST_PROCESSES_THREASHOLD_VALUES`. */
@@ -84,6 +86,54 @@ export function ApolloOptionsPanel(props: { model: CatalogModel; chunk: number; 
           disabled={props.busy}
           onChange={(v) => props.update({ apolloOverlap: Number(v) })}
         />
+      </Row>
+    </>
+  );
+}
+
+const SAM_STEPS = [4, 8, 12, 16, 24, 32];
+const SAM_CHUNKS = [5, 10, 15, 20, 30];
+const SAM_OVERLAPS = [0, 1, 2, 3, 4];
+
+export function SamOptionsPanel(props: { sam: SamOptions; busy: boolean; update: (sam: SamOptions) => void }) {
+  const set = (patch: Partial<SamOptions>) => props.update({ ...props.sam, ...patch });
+  const withValue = (list: number[], v: number) => (list.includes(v) ? list : [...list, v].sort((a, b) => a - b));
+  return (
+    <>
+      <Row label="Steps" tip="Steps of the sampler, two model runs each; 16 is SAM-Audio's own. Fewer is faster and rougher.">
+        <Select
+          aria-label="SAM-Audio steps"
+          value={String(props.sam.steps)}
+          options={withValue(SAM_STEPS, props.sam.steps).map((n) => ({ value: String(n), label: n === 16 ? "16 (Default)" : String(n) }))}
+          disabled={props.busy}
+          onChange={(v) => set({ steps: Number(v) })}
+        />
+      </Row>
+      <Row label="Chunk size" tip="Seconds per model run. SAM-Audio was trained on about 10 s clips; longer chunks need much more memory.">
+        <Select
+          aria-label="SAM-Audio chunk size"
+          value={String(props.sam.chunkSeconds)}
+          options={withValue(SAM_CHUNKS, props.sam.chunkSeconds).map((n) => ({ value: String(n), label: n === 10 ? "10 s (Default)" : `${n} s` }))}
+          disabled={props.busy}
+          onChange={(v) => {
+            const chunkSeconds = Number(v);
+            set({ chunkSeconds, overlapSeconds: Math.min(props.sam.overlapSeconds, chunkSeconds - 1) });
+          }}
+        />
+      </Row>
+      <Row label="Overlap" tip="Seconds consecutive chunks share and cross-fade over.">
+        <Select
+          aria-label="SAM-Audio overlap"
+          value={String(props.sam.overlapSeconds)}
+          options={withValue(SAM_OVERLAPS, props.sam.overlapSeconds)
+            .filter((n) => n < props.sam.chunkSeconds)
+            .map((n) => ({ value: String(n), label: n === 2 ? "2 s (Default)" : `${n} s` }))}
+          disabled={props.busy}
+          onChange={(v) => set({ overlapSeconds: Number(v) })}
+        />
+      </Row>
+      <Row label="Mono" tip="Separate the mono downmix, as SAM-Audio itself does: half the work, mono stems.">
+        <Switch aria-label="SAM-Audio mono" checked={props.sam.mono} disabled={props.busy} onChange={(mono) => set({ mono })} />
       </Row>
     </>
   );

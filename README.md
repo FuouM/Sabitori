@@ -39,6 +39,8 @@ tools\.venv\Scripts\python.exe tools\convert_vr.py            # every VR model, 
 
 Sabitori is portable: converted models go to `models\` next to the Sabitori executable (or `SABITORI_MODELS_DIR`); nothing is written to per-user folders. Apollo restoration: convert with `tools\.venv\Scripts\python.exe tools\convert_apollo.py`, then `sabitori-cli separate in.wav --model Default_Model` writes `in_restored.wav`.
 
+SAM-Audio (Meta's text-prompted separation, experimental, not checked on hardware yet): accept the terms on [facebook/sam-audio-large](https://huggingface.co/facebook/sam-audio-large), `hf auth login`, clone [sam-audio](https://github.com/facebookresearch/sam-audio) and [dacvae](https://github.com/facebookresearch/dacvae) into `.references\`, `uv sync --group sam-audio` in `tools\`, then `tools\.venv\Scripts\python.exe tools\convert_sam_audio.py [--prompt Vocals=vocals Drums=drums ...] [--precision fp16|fp32]`. `sabitori-cli separate in.wav --model sam-audio-large [--stem Vocals]` writes one file per prompt (with `--stem`, that prompt and the rest of the mix). The weights are under Meta's SAM License, which every export carries as `LICENSE-SAM.txt`.
+
 ```powershell
 . .\env.ps1
 & "$env:CARGO_HOME\bin\cargo.exe" build --release -p sabitori-cli

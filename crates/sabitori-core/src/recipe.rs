@@ -287,11 +287,15 @@ pub struct ModelOptions {
     /// UVR's stem selector for a main MDX-C model with more than two stems (`mdxnet_stems_var`):
     /// `None` = "All Stems" (every stem under its name); a stem = that stem and its complement
     /// (`No <stem>`: the mix minus it), with primary/secondary-only output as for two stems.
+    /// For a SAM-Audio model, the same choice among its prompts.
     #[serde(default)]
     pub mdxc_stem: Option<String>,
     /// UVR's Apollo "Overlap" (0–50; default 2). The chunk size is the Apollo export's.
     pub apollo_overlap: usize,
     pub vr: VrOptions,
+    /// SAM-Audio steps, chunking and noise seed.
+    #[serde(default)]
+    pub sam: crate::sam_audio::SamOptions,
 }
 
 impl Default for ModelOptions {
@@ -302,6 +306,7 @@ impl Default for ModelOptions {
             mdxc_stem: None,
             apollo_overlap: crate::apollo::DEFAULT_OVERLAP,
             vr: VrOptions::default(),
+            sam: crate::sam_audio::SamOptions::default(),
         }
     }
 }
@@ -318,6 +323,7 @@ impl ModelOptions {
             crate::apollo::MAX_OVERLAP,
             self.apollo_overlap
         );
+        self.sam.validate()?;
         Ok(())
     }
 }

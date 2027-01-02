@@ -43,6 +43,9 @@ dependencies = [
 # Diagnostics: `py-spy dump --pid N` on stalled reference/export jobs.
 [dependency-groups]
 dev = ["py-spy>=0.4"]
+# convert_sam_audio.py: SAM-Audio's T5 text encoder, its ODE solver for the reference, DACVAE's imports
+# (`uv sync --group sam-audio`)
+sam-audio = ["transformers>=4.54", "torchdiffeq>=0.2.5", "tqdm>=4.66"]
 
 [tool.uv]
 package = false
