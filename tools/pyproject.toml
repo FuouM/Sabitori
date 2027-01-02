@@ -31,7 +31,7 @@ dependencies = [
     # MSST segm_models (MaxViT U-Net) and swin_upernet (Swin UperNet): their backbones' module definitions
     "segmentation-models-pytorch>=0.3",
     "timm>=1.0",
-    "transformers~=4.35",  # MSST requirements.txt; 5.x restructured Swin (swin_upernet keys)
+    "transformers>=4.35,<6.0",  # MSST requirements.txt; 5.x restructured Swin (swin_upernet keys)
     "six>=1.16",
     "soundfile>=0.12",
     "torch>=2.4",
