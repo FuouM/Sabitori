@@ -38,20 +38,18 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ort::{
-    session::{RunOptions, Session},
-    value::TensorRef,
-};
+use ort::{session::RunOptions, value::TensorRef};
 use serde::{Deserialize, Serialize};
 use yojin::{
     guard::{MemoryGuard, gib},
     memory::Graph,
     plan::{self, DoesNotFit, Factor},
-    runtime::{Backend, Runtime, SessionConfig},
+    runtime::{Backend, Model, Runtime, SessionConfig},
 };
 
 use crate::{
     audio::{self, MODEL_RATE, Stereo},
+    gpu_safety::ProbeGraph,
     mdxc::manifest_json,
     separate::profile,
     uvr,
@@ -196,7 +194,7 @@ pub struct Prompt {
 
 impl Manifest {
     pub fn read(dir: &Path) -> Result<Self> {
-        let (path, v) = manifest_json(dir, Some(FAMILY), FORMAT, "re-export it with tools/convert_sam_audio.py")?;
+        let (path, v) = manifest_json(dir, Some(FAMILY), FORMAT..=FORMAT, "re-export it with tools/convert_sam_audio.py")?;
         let m: Manifest = serde_json::from_value(v).with_context(|| format!("parsing {}", path.display()))?;
         ensure!(m.hop > 0 && m.feature_dim > 0 && m.text_dim > 0 && m.sample_rate > 0, "{}: empty codec geometry", path.display());
         ensure!(!m.prompts.is_empty(), "{}: no prompts", path.display());
@@ -219,6 +217,21 @@ impl Manifest {
         let mut files: Vec<String> = [&g.encode, &g.dit, &g.decode].into_iter().flat_map(ManifestGraph::files).map(str::to_owned).collect();
         files.push(self.text_features.clone());
         files
+    }
+
+    /// The three graphs on one second of one channel, for `gpu-safety prove` (proofs do not depend on sizes).
+    pub fn probe_graphs(&self) -> Vec<ProbeGraph> {
+        let frames = (self.sample_rate as usize).div_ceil(self.hop);
+        let graph = |g: &ManifestGraph, dims: &[(&str, usize)]| ProbeGraph {
+            file: g.onnx.clone(),
+            dims: std::iter::once((BATCH_DIM, 1)).chain(dims.iter().copied()).map(|(n, v)| (n.to_owned(), v as i64)).collect(),
+            dml_graph_fusion: true,
+        };
+        vec![
+            graph(&self.graphs.encode, &[(SAMPLES_DIM, frames * self.hop)]),
+            graph(&self.graphs.dit, &[(FRAMES_DIM, frames), (TOKENS_DIM, self.prompts[0].tokens)]),
+            graph(&self.graphs.decode, &[(FRAMES_DIM, frames)]),
+        ]
     }
 
     /// Precision as bits (32 or 16): the catalog orders a model's exports by it.
@@ -249,9 +262,9 @@ fn pool_factor(backend: Backend, dml_fused: bool) -> Factor {
 /// A converted SAM-Audio model, loaded.
 pub struct SamAudioModel {
     pub manifest: Manifest,
-    encode: Session,
-    dit: Session,
-    decode: Session,
+    encode: Model,
+    dit: Model,
+    decode: Model,
     /// Every prompt's T5 features, `[tokens, text_dim]`, in prompt order.
     text: Vec<Vec<f32>>,
     /// Channels per vector-field run (1 or 2), as the plan allows.
@@ -314,7 +327,7 @@ impl SamAudioModel {
             );
             return Err(need.context(DoesNotFit(dir.to_owned())));
         };
-        let mut cfg = cfg.clone();
+        let mut cfg = crate::gpu_safety::for_export(cfg, dir)?;
         // Fixed per export: the batch of the vector field. Frames, samples and tokens vary (the last
         // chunk of a short file, each prompt's length).
         let mut dit_cfg = cfg.clone();
@@ -323,7 +336,7 @@ impl SamAudioModel {
         cfg.dimension_overrides.retain(|(n, _)| n != BATCH_DIM);
         cfg.dimension_overrides.push((BATCH_DIM.to_owned(), 1));
         let models = [(path(&m.graphs.encode.onnx), cfg.clone()), (path(&m.graphs.dit.onnx), dit_cfg), (path(&m.graphs.decode.onnx), cfg)];
-        let [encode, dit, decode]: [Session; 3] =
+        let [encode, dit, decode]: [Model; 3] =
             rt.sessions(&models, 3, &|| guard.check())?.try_into().map_err(|_| anyhow!("expected three sessions"))?;
         let text = read_text(&path(&m.text_features), m)?;
         Ok(Self { manifest, encode, dit, decode, text, batch, chunk_frames, estimate, inference_seconds: 0.0 })
@@ -491,10 +504,10 @@ fn timed<T>(acc: &mut f64, f: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 /// One run of a one-input, one-output graph: its output values.
-fn run_one(session: &mut Session, input: &str, shape: &[usize], data: &[f32], run: &RunOptions, what: &str) -> Result<Vec<f32>> {
+fn run_one(session: &mut Model, input: &str, shape: &[usize], data: &[f32], run: &RunOptions, what: &str) -> Result<Vec<f32>> {
     let tensor = TensorRef::from_array_view((shape.to_vec(), data))?;
     let mut span = profile::span("ort.run");
-    let outputs = session.run_with_options(ort::inputs![input => tensor], run).with_context(|| format!("{what} inference"))?;
+    let outputs = session.run(ort::inputs![input => tensor], run).with_context(|| format!("{what} inference"))?;
     span.bytes(size_of_val(data));
     drop(span);
     let (_, result) = outputs[0].try_extract_tensor::<f32>().with_context(|| format!("{what} output"))?;
@@ -502,13 +515,13 @@ fn run_one(session: &mut Session, input: &str, shape: &[usize], data: &[f32], ru
 }
 
 /// The codec decoder on `[1, t, c]` features with the watermark `message`.
-fn run_decode(session: &mut Session, t: usize, c: usize, features: &[f32], message: &[f32], run: &RunOptions) -> Result<Vec<f32>> {
+fn run_decode(session: &mut Model, t: usize, c: usize, features: &[f32], message: &[f32], run: &RunOptions) -> Result<Vec<f32>> {
     let inputs = ort::inputs![
         "features" => TensorRef::from_array_view(([1usize, t, c], features))?,
         "message" => TensorRef::from_array_view(([1usize, message.len()], message))?,
     ];
     let mut span = profile::span("ort.run");
-    let outputs = session.run_with_options(inputs, run).context("SAM-Audio codec decoder inference")?;
+    let outputs = session.run(inputs, run).context("SAM-Audio codec decoder inference")?;
     span.bytes(size_of_val(features));
     drop(span);
     let (_, wav) = outputs[0].try_extract_tensor::<f32>().context("SAM-Audio codec decoder output")?;
@@ -526,7 +539,7 @@ fn watermark(seed: u64, start: usize, prompt: usize, row: usize, part: usize, bi
 /// One evaluation of the vector field at `time`.
 #[allow(clippy::too_many_arguments)]
 fn run_dit(
-    session: &mut Session,
+    session: &mut Model,
     shape: [usize; 3],
     noisy: &[f32],
     features: &[f32],
@@ -543,7 +556,7 @@ fn run_dit(
         "time" => TensorRef::from_array_view(([1usize], std::slice::from_ref(&time)))?,
     ];
     let mut span = profile::span("ort.run");
-    let outputs = session.run_with_options(inputs, run).context("SAM-Audio vector field inference")?;
+    let outputs = session.run(inputs, run).context("SAM-Audio vector field inference")?;
     span.bytes(size_of_val(noisy) * 2);
     drop(span);
     let (_, v) = outputs[0].try_extract_tensor::<f32>().context("SAM-Audio vector field output")?;

@@ -614,7 +614,7 @@ impl Separator {
             return Ok(());
         }
         if info.kind == Kind::SamAudio {
-            let stems = match self.run_model(run, model, StepRole::Main, src)? {
+            let stems = match self.run_model(run, model, StepRole::Main, src, StemChoice::Both)? {
                 Raw::SamAudio(s) => s,
                 _ => unreachable!("SAM-Audio model"),
             };
@@ -1112,7 +1112,8 @@ impl Separator {
         let (_, model) = self.model.as_mut().expect("loaded above");
         let rate = match model {
             Loaded::Mdxc(m) => m.manifest.sample_rate,
-            Loaded::Mdx(_) | Loaded::Vr(_) | Loaded::Apollo(_) => MODEL_RATE,
+            // SAM-Audio resamples to its codec's rate and back itself.
+            Loaded::Mdx(_) | Loaded::Vr(_) | Loaded::Apollo(_) | Loaded::SamAudio(_) => MODEL_RATE,
         };
         ensure!(
             rate == src.rate,
@@ -1626,6 +1627,7 @@ impl ModelInfo {
                     primary: ALL_STEMS.to_owned(),
                     mdxc: None,
                     flags: ModelFlags::default(),
+                    rate: MODEL_RATE,
                 }
             }
         })
