@@ -8,8 +8,9 @@ SAM-Audio separates the sound a text prompt describes from a mix: a flow-matchin
 DACVAE codec features and the prompt's T5-base features, turns Gaussian noise into the codec features of the
 target and of the residual (the mix without it), which the codec decodes. Not a UVR model: `--model` is a Hugging
 Face id (the repos are gated: accept Meta's terms on the model page and `hf auth login` first) or a folder holding
-its `config.json` and `checkpoint.pt`. Every size and its `-tv` variant converts the same way; Meta has published no
-stem-specific finetunes, so stems come from the prompts.
+its `config.json` and `checkpoint.pt`. Ungated repackagings that split the checkpoint (`audioghostai/sam-audio-*`:
+`model.fp32.safetensors`, the codec in `sam-audio-shared/audio_codec.safetensors`) work too. Every size and its `-tv`
+variant converts the same way; Meta has published no stem-specific finetunes, so stems come from the prompts.
 
 The export (`<out>/<model>-fp16` or `-fp32`) holds three graphs and the prompts' text features:
 
@@ -155,26 +156,45 @@ def import_upstream(sam_src, dac_src):
     )
 
 
-def checkpoint_dir(model):
-    """`model` as a folder holding config.json and checkpoint.pt: as is, or downloaded from Hugging Face."""
+SPLIT = ("model.fp32.safetensors", "audio_codec.safetensors")  # a split checkpoint: everything but the codec, the codec
+
+
+def checkpoint_files(model):
+    """`model`'s config.json and weight files (`checkpoint.pt`, or the SPLIT pair): in a folder, or downloaded from
+    Hugging Face, where a split checkpoint's codec is in `<owner>/sam-audio-shared`."""
     if os.path.isdir(model):
-        for f in ("config.json", "checkpoint.pt"):
-            if not os.path.isfile(os.path.join(model, f)):
+        have = [f for f in ("config.json", "checkpoint.pt", *SPLIT) if os.path.isfile(os.path.join(model, f))]
+        weights = ["checkpoint.pt"] if "checkpoint.pt" in have else list(SPLIT)
+        for f in ("config.json", *weights):
+            if f not in have:
                 sys.exit(f"{model} has no {f}")
-        return model
-    from huggingface_hub import snapshot_download
+        return [os.path.join(model, f) for f in ("config.json", *weights)]
+    from huggingface_hub import HfApi, hf_hub_download
     from huggingface_hub.errors import GatedRepoError
 
     try:
-        return snapshot_download(model, allow_patterns=["config.json", "checkpoint.pt"])
+        names = {s.rfilename for s in HfApi().model_info(model).siblings}
+        config = hf_hub_download(model, "config.json")
+        if SPLIT[0] in names:
+            return [config, hf_hub_download(model, SPLIT[0]), hf_hub_download(f"{model.split('/')[0]}/sam-audio-shared", SPLIT[1])]
+        return [config, hf_hub_download(model, "checkpoint.pt")]
     except GatedRepoError:
         sys.exit(f"{model} is gated: accept Meta's terms on https://huggingface.co/{model}, then `hf auth login`")
 
 
-def build(up, ckpt_dir, device):
+def load_state(weights):
+    """The tensors of `checkpoint_files`' weight files."""
+    if weights[0].endswith(".pt"):
+        return torch.load(weights[0], map_location="cpu", weights_only=True, mmap=True)
+    from safetensors.torch import load_file
+
+    return {k: v for path in weights for k, v in load_file(path).items()}
+
+
+def build(up, config, weights, device):
     """The parts of `SAMAudio` a text-prompted separation runs (codec, proj, the video/anchor alignment, memory_proj,
     timestep embedding, DiT), as upstream builds them, with the checkpoint's weights."""
-    with open(os.path.join(ckpt_dir, "config.json"), encoding="utf-8") as f:
+    with open(config, encoding="utf-8") as f:
         cfg = up.config.SAMAudioConfig(**json.load(f))
     m = up.model.SAMAudio.__new__(up.model.SAMAudio)
     nn.Module.__init__(m)
@@ -185,7 +205,7 @@ def build(up, ckpt_dir, device):
     m.embed_anchors = up.model.EmbedAnchors(cfg.num_anchors, cfg.anchor_embedding_dim, cfg.transformer.dim)
     m.memory_proj = nn.Linear(cfg.text_encoder.dim, cfg.transformer.dim)
     m.timestep_emb = up.model.SinusoidalEmbedding(cfg.transformer.dim)
-    state = torch.load(os.path.join(ckpt_dir, "checkpoint.pt"), map_location="cpu", weights_only=True, mmap=True)
+    state = load_state(weights)
     own = m.state_dict()
     missing = sorted(set(own) - set(state))
     if missing:
@@ -407,9 +427,9 @@ def convert_one(model_id, a, up, device):
     stems = [s for s, _ in prompts]
     if len(set(s.lower() for s in stems)) != len(stems) or any(not s or not t for s, t in prompts):
         raise ValueError(f"--prompt: stem names must be unique and prompts non-empty, got {a.prompt}")
-    ckpt = checkpoint_dir(model_id)
+    config, *weights = checkpoint_files(model_id)
     log(f"{name}: building")
-    cfg, m = build(up, ckpt, device)
+    cfg, m = build(up, config, weights, device)
     codec = m.audio_codec
     remove_weight_norm(codec)
     hop, rate, dim = cfg.audio_codec.hop_length, cfg.audio_codec.sample_rate, cfg.audio_codec.codebook_dim
@@ -516,7 +536,7 @@ def convert_one(model_id, a, up, device):
     manifest = {
         "format": MANIFEST_FORMAT,
         "family": FAMILY,
-        "source": {"model": model_id, "file": name, "hash": model_hash(os.path.join(ckpt, "checkpoint.pt"))},
+        "source": {"model": model_id, "file": name, "hash": model_hash(weights[0])},
         "sampleRate": rate,
         "hop": hop,
         "featureDim": dim,
@@ -543,7 +563,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--model", nargs="+", default=[DEFAULT_MODEL],
                    help=f"Hugging Face ids or folders with config.json + checkpoint.pt (default {DEFAULT_MODEL}; "
-                        "also facebook/sam-audio-small, -base and the -tv variants)")
+                        "also facebook/sam-audio-small, -base and the -tv variants, and the ungated "
+                        "audioghostai/sam-audio-*)")
     p.add_argument("--prompt", nargs="+", default=DEFAULT_PROMPTS,
                    help="STEM=TEXT (or TEXT, stem = its title case): one stem each, in this order "
                         f"(default {' '.join(DEFAULT_PROMPTS)})")
